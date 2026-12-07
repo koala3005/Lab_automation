@@ -2,8 +2,7 @@
 """
 Bench instrument GUI for:
   Siglent SPD3303X-E (PSU), Siglent SDM3045X (DMM),
-  Siglent SDG1032X (generator), and a scope: Tektronix TDS202B or Siglent SDS1202X-E
-  (the scope type is detected from *IDN? when you connect)
+  Siglent SDG1032X (generator), Tektronix TDS202B or Siglent SDS1202X-E (scope)
 
 Needs measure_automation.py in the same folder (it provides the instrument classes).
 
@@ -40,6 +39,52 @@ except ImportError as e:
     raise SystemExit(f"Missing package: {e.name}\nInstall with: pip install pyvisa numpy matplotlib")
 
 import measure_automation as ma
+import instrument_profiles as P
+
+
+class TreeTip:
+    """Pop-up with the full text of the row under the mouse (the columns are too narrow for long texts)."""
+
+    def __init__(self, tree, text_for):
+        self.tree, self.text_for = tree, text_for
+        self.tip = None
+        self.job = None
+        self.last = None
+        tree.bind("<Motion>", self.motion, add="+")
+        tree.bind("<Leave>", self.leave, add="+")
+        tree.bind("<ButtonPress>", self.leave, add="+")
+        tree.bind("<MouseWheel>", self.leave, add="+")
+
+    def motion(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if iid == self.last:
+            return
+        self.hide()
+        self.last = iid
+        if iid:
+            self.job = self.tree.after(400, lambda: self.show(iid, ev.x_root, ev.y_root))
+
+    def show(self, iid, x, y):
+        text = self.text_for(iid)
+        if not text:
+            return
+        self.tip = tk.Toplevel(self.tree)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x + 14}+{y + 18}")
+        tk.Label(self.tip, text=text, justify="left", background="#ffffe1", foreground="black", relief="solid",
+                 borderwidth=1, wraplength=560, padx=6, pady=4).pack()
+
+    def hide(self):
+        if self.job:
+            self.tree.after_cancel(self.job)
+            self.job = None
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+    def leave(self, *_):
+        self.hide()
+        self.last = None
 
 
 class InfoToolbar(NavigationToolbar2Tk):
@@ -58,21 +103,12 @@ INSTRUMENTS = [
     ("psu", "SPD3303X-E power supply", ma.SPD3303X),
     ("dmm", "SDM3045X multimeter", ma.SDM3045X),
     ("gen", "SDG1032X generator", ma.SDG1032X),
-    ("scope", "Oscilloscope (TDS202B / SDS1202X-E)", ma.open_scope),
+    ("scope", "Scope (Tektronix TDS / Siglent SDS)", ma.TDS202B),
 ]
 NAMES = {k: label for k, label, _ in INSTRUMENTS}
-FS_METHODS = ["Scope measurements (fast)", "Waveform capture + sine fit (accurate)"]
-IDN_MATCH = {"psu": "SPD3303", "dmm": "SDM3045", "gen": "SDG1032", "scope": ("TDS", "SDS")}
 
-SCOPE_MEAS = [("PK2pk", "Vpp", "V"), ("CRMs", "RMS", "V"), ("MEAN", "Mean", "V"),
-              ("FREQuency", "Frequency", "Hz"), ("PERIod", "Period", "s"),
-              ("MAXImum", "Max", "V"), ("MINImum", "Min", "V")]
+SCOPE_MEAS = list(P.SCOPE_MEAS_ALL)
 SCOPE_DEFAULT_SLOTS = [(1, "PK2pk"), (1, "FREQuency"), (1, "CRMs"), (2, "PK2pk"), (2, "CRMs")]
-
-DMM_FUNCS = {
-    "DC voltage": ("vdc", "V"), "AC voltage": ("vac", "V"), "DC current": ("idc", "A"),
-    "Resistance": ("res", "Ω"), "Frequency": ("freq", "Hz"),
-}
 
 
 # ----------------------------------------------------------------------------
@@ -84,6 +120,8 @@ def eng(x, unit):
         return "—"
     if abs(x) >= 9e37:
         return "overload"
+    if unit.startswith("°"):   # degrees: no SI prefix
+        return f"{x:.5g} {unit}"
     if x == 0:
         return f"0 {unit}"
     for scale, p in [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")]:
@@ -117,10 +155,12 @@ def ui_guard(fn):
 # ----------------------------------------------------------------------------
 # scope setup lists, SI parsing, plot rendering (shared by the screen and the saved pictures)
 # ----------------------------------------------------------------------------
-VDIV_STEPS = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50]
+VDIV_STEPS = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
 VDIV_LABELS = [eng(v, "V") for v in VDIV_STEPS]
 VDIV_BY_LABEL = dict(zip(VDIV_LABELS, VDIV_STEPS))
-TDIV_STEPS = sorted(set(ma.TDS202B.TDIV_STEPS) | set(ma.SDS1202XE.TDIV_STEPS))
+TDIV_STEPS = sorted(
+    tv for e in range(-9, 2) for m in (1, 2.5, 5)
+    if 5e-9 <= (tv := float(f"{m * 10.0 ** e:.3g}")) <= 50)
 TDIV_LABELS = [eng(v, "s") for v in TDIV_STEPS]
 TDIV_BY_LABEL = dict(zip(TDIV_LABELS, TDIV_STEPS))
 
@@ -130,6 +170,14 @@ def nearest_label(steps, labels, x):
         return labels[0]
     i = min(range(len(steps)), key=lambda k: abs(math.log(steps[k] / x)))
     return labels[i]
+
+
+def var_values(var, app):
+    """Values of the combobox that owns this variable (used to restore the scope's own spelling)."""
+    for cb in app.trigger_cbs:
+        if cb[0] is var:
+            return list(cb[1]["values"])
+    return []
 
 
 def lookup(mapping, var, name):
@@ -157,6 +205,62 @@ def fmt(x, unit):
     if unit == "dB":
         return f"{x:.2f} dB"
     return eng(x, unit)
+
+
+def fmt_fine(x, unit, dec=5):
+    """Fixed number of decimals (so every digit can be scrolled): '1.20000 ms', '-12.3400 dB'."""
+    if x is None or (isinstance(x, float) and math.isnan(x)):
+        return "—"
+    if unit == "dB":
+        return f"{x:.{dec - 1}f} dB"
+    if x == 0:
+        return f"{0:.{dec}f} {unit}"
+    for scale, p in [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")]:
+        if abs(x) >= scale or scale == 1e-9:
+            return f"{x / scale:.{dec}f} {p}{unit}"
+
+
+_NUMTXT = re.compile(r"^(\s*[-+]?)(\d*)([.,]?)(\d*)(.*)$")
+
+
+def _unit_scale(text):
+    """Multiplier of the prefix in a text like '1.2 ms' (1e-3); 1 if it cannot be read."""
+    rest = _NUMTXT.match(text).group(5)
+    try:
+        return parse_si("1" + rest)
+    except ValueError:
+        return 1.0
+
+
+def digit_exponent(text, idx):
+    """Power of ten of the digit at character position idx in '12.345 ms' (None if that is not a digit)."""
+    pre, ip, dot, fp, _ = _NUMTXT.match(text).groups()
+    s0 = len(pre)
+    d = s0 + len(ip)
+    if s0 <= idx < d:
+        return d - idx - 1
+    if dot and d < idx <= d + len(fp):
+        return -(idx - d)
+    return None
+
+
+def digit_index(text, exp):
+    """Character position of the digit with weight 10**exp (clamped to the digits that exist)."""
+    pre, ip, dot, fp, _ = _NUMTXT.match(text).groups()
+    if not (ip or fp):
+        return None
+    s0 = len(pre)
+    d = s0 + len(ip)
+    if exp >= 0:
+        return max(s0, d - 1 - exp) if ip else d + 1
+    return d + min(-exp, len(fp)) if fp else max(s0, d - 1)
+
+
+def wheel_step(text, exp, direction):
+    """Raise (+1) or lower (-1) the digit of weight 10**exp in '12.345 ms'; decimals and unit stay."""
+    pre, ip, dot, fp, rest = _NUMTXT.match(text).groups()
+    val = float(f"{pre.strip()}{ip or '0'}.{fp or '0'}")
+    return f"{val + direction * 10.0 ** exp:.{len(fp)}f}{rest}"
 
 
 def pick_panel(ctx, src):
@@ -294,59 +398,6 @@ def render_sweep(fig, kind, rows, rect=(0, 0, 1, 1)):
     fig.tight_layout(rect=rect)
 
 
-def sine_fit(t, y, f):
-    """Least-squares fit of y = a*cos(wt) + b*sin(wt) + c at the known frequency f.
-
-    Returns (amplitude [peak], phase [rad, y ~ A*cos(wt + phase)], offset, rms residual)."""
-    t = np.asarray(t, float)
-    y = np.asarray(y, float)
-    w = 2 * np.pi * f * t
-    A = np.column_stack((np.cos(w), np.sin(w), np.ones_like(w)))
-    coef = np.linalg.lstsq(A, y, rcond=None)[0]
-    resid = y - A @ coef
-    a, b, c = coef
-    return float(np.hypot(a, b)), float(np.arctan2(-b, a)), float(c), float(np.sqrt(np.mean(resid ** 2)))
-
-
-def fft_db(t, v, window="HANNING"):
-    """One-sided spectrum in dBV rms (what the scope's FFT shows). -> (freq_Hz, dB)."""
-    n = len(v)
-    if n < 8:
-        raise ValueError("too few points for an FFT")
-    dt = float(t[1] - t[0])
-    name = window.upper()
-    k = np.arange(n)
-    if name.startswith("FLAT"):
-        a = (0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368)
-        x = 2 * np.pi * k / (n - 1)
-        w = a[0] - a[1] * np.cos(x) + a[2] * np.cos(2 * x) - a[3] * np.cos(3 * x) + a[4] * np.cos(4 * x)
-    elif name.startswith("RECT"):
-        w = np.ones(n)
-    else:
-        w = np.hanning(n)
-    amp = np.abs(np.fft.rfft(np.asarray(v, float) * w)) * 2.0 / np.sum(w)   # peak amplitude per bin
-    amp[0] /= 2.0                                                           # DC bin is not doubled
-    rms = amp / np.sqrt(2.0)
-    return np.fft.rfftfreq(n, dt), 20 * np.log10(np.maximum(rms, 1e-12))
-
-
-def soft_math(expr, chans):
-    """Evaluate the GUI's math expression ('CH1-CH2', 'FFT (CH1, HANNING)', ...) on captured data.
-
-    chans = {1: (t, v), 2: (t, v)}. Returns (t, v) or, for an FFT, (freq, dB)."""
-    e = expr.upper().replace(" ", "")
-    m = re.fullmatch(r"FFT\(CH([12]),?(\w*)\)", e)
-    if m:
-        t, v = chans[int(m.group(1))]
-        return fft_db(t, v, m.group(2) or "HANNING")
-    m = re.fullmatch(r"CH([12])([+-])CH([12])", e)
-    if m:
-        (ta, va), (_, vb) = chans[int(m.group(1))], chans[int(m.group(3))]
-        n = min(len(va), len(vb))
-        return ta[:n], (va[:n] + vb[:n] if m.group(2) == "+" else va[:n] - vb[:n])
-    raise ValueError(f"unsupported math expression '{expr}'")
-
-
 def draw_info(fig, title, columns, top=0.27):
     """Info block under the plot: columns = [(heading, [lines]), ...]."""
     fig.text(0.5, 0.99, title, ha="center", va="top", fontsize=13, weight="bold")
@@ -383,6 +434,24 @@ class App(tk.Tk):
         self.applied, self.idns = {}, {}
         self.sweep_meta, self.last_sweep_rows, self.sweep_total = None, [], 0
         self._reset_settings = False
+        # every supported instrument, for the closed "All supported instruments" list on the Instruments tab
+        self.all_profiles = {
+            "all_psu": P.default_profile("psu"), "all_dmm": P.default_profile("dmm"),
+            "all_gen": P.default_profile("gen"),
+            "all_tds": P.identify("TEKTRONIX,TDS 2002B,,", "scope"),
+            "all_sds": P.identify("Siglent Technologies,SDS1202X-E,,", "scope")}
+        self.all_kind = {"all_psu": "psu", "all_dmm": "dmm", "all_gen": "gen", "all_tds": "scope",
+                         "all_sds": "scope"}
+        self.all_label = {"all_psu": "Power supply", "all_dmm": "Multimeter", "all_gen": "Generator",
+                          "all_tds": "Scope", "all_sds": "Scope"}
+        for rp in self.all_profiles.values():
+            rp["idn"] = ""
+        self.profiles = {k: P.default_profile(k) for k, _, _ in INSTRUMENTS}
+        self.verified = {}          # kind -> {capability id: (True / False / None, detail)}
+        self.verified_store = {}    # saved in gui_config.json, key "kind|model|serial"
+        self.dmm_sig = None         # the DMM commands last sent (so they are only re-sent when they change)
+        self.dmm_stat = None
+        self.con_history, self.con_pos = [], 0
 
         self.addr = dict(ma.RESOURCES)
         self.saved = {}
@@ -393,6 +462,8 @@ class App(tk.Tk):
             self.addr.update({k: raw[k] for k in self.addr if isinstance(raw.get(k), str)})
             if isinstance(raw.get("settings"), dict):
                 self.saved = raw["settings"]
+            if isinstance(raw.get("verified"), dict):
+                self.verified_store = raw["verified"]
         except Exception:
             pass
 
@@ -402,17 +473,23 @@ class App(tk.Tk):
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=6, pady=6)
         tabs = {}
-        for name in ("Connection", "Power supply", "Multimeter", "Generator", "Scope", "Sweeps"):
+        for name in ("Connection", "Instruments", "Power supply", "Multimeter", "Generator", "Scope", "Sweeps",
+                     "Console"):
             f = ttk.Frame(nb, padding=10)
             nb.add(f, text=name)
             tabs[name] = f
 
         self.build_conn(tabs["Connection"])
+        self.build_inst(tabs["Instruments"])
         self.build_psu(tabs["Power supply"])
         self.build_dmm(tabs["Multimeter"])
         self.build_gen(tabs["Generator"])
         self.build_scope(tabs["Scope"])
         self.build_sweeps(tabs["Sweeps"])
+        self.build_console(tabs["Console"])
+        for k, _, _ in INSTRUMENTS:
+            self.apply_profile(k)
+        self.refresh_caps_view()
 
         self.after(50, self.pump)
         self.after(30000, self.autosave)
@@ -481,6 +558,8 @@ class App(tk.Tk):
                     except Exception:
                         pass
                 data["settings"] = settings
+            if self.verified_store:
+                data["verified"] = self.verified_store
             tmp = CONFIG + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(data, f, indent=2)
@@ -623,10 +702,9 @@ class App(tk.Tk):
             for cb in self.addr_cbs.values():
                 cb["values"] = [r for r, _ in found]
             for res, idn in found:
-                for k, pat in IDN_MATCH.items():
-                    pats = (pat,) if isinstance(pat, str) else pat
-                    if any(p in idn.upper() for p in pats) and k not in self.dev:
-                        self.addr_vars[k].set(res)
+                kind = P.guess_kind(idn)
+                if kind in self.addr_vars and kind not in self.dev:
+                    self.addr_vars[kind].set(res)
             self.set_status(f"Found {len(found)} resource(s); matching instruments filled in.")
 
         self.run_bg(work, done)
@@ -669,6 +747,10 @@ class App(tk.Tk):
                 except Exception:
                     inst.close()
                     raise
+                if k == "scope" and P.identify(idn, "scope").get("flavor") == "sds" \
+                        and not isinstance(inst, ma.SDS1000XE):
+                    inst.close()
+                    inst = ma.SDS1000XE(rm, addr, k)
                 self.dev[k] = inst
             return idn
 
@@ -677,25 +759,10 @@ class App(tk.Tk):
                 self.conn_lbl[k].config(text=f"failed: {str(err)[:90]}", foreground="red")
                 self.conn_btn[k].config(text="Connect")
             else:
-                self.conn_lbl[k].config(text=idn[:90], foreground="green")
                 self.idns[k] = idn
                 self.conn_btn[k].config(text="Disconnect")
-                if k == "scope":
-                    self.update_scope_lists()
-                self.save_config()
+                self.on_connected(k, idn)
         self.run_bg(work, done)
-
-    def update_scope_lists(self):
-        """Offer only the time/div steps the connected scope has (1-2.5-5 on the TDS, 1-2-5 on the SDS)."""
-        sc = self.dev.get("scope")
-        if sc is None:
-            return
-        steps = sc.TDIV_STEPS
-        labels = [eng(v, "s") for v in steps]
-        self.sc_tdiv_cb["values"] = labels
-        cur = TDIV_BY_LABEL.get(self.sc_tdiv.get())
-        if cur is not None and self.sc_tdiv.get() not in labels:
-            self.sc_tdiv.set(nearest_label(steps, labels, cur))
 
     def disconnect(self, k):
         def work():
@@ -709,12 +776,402 @@ class App(tk.Tk):
             self.conn_btn[k].config(text="Connect")
         self.run_bg(work, done)
 
+    # ---------------- model detection, capability lists ----------------
+    @staticmethod
+    def sig_key(prof):
+        return f"{prof['kind']}|{prof['model']}|{prof['serial']}"
+
+    def cap_ok(self, k, cid):
+        """False only when this capability was verified on the instrument and failed."""
+        r = self.verified.get(k, {}).get(cid)
+        return not (r and r[0] is False)
+
+    def on_connected(self, k, idn):
+        prof = P.identify(idn, k)
+        self.profiles[k] = prof
+        stored = self.verified_store.get(self.sig_key(prof), {})
+        self.verified[k] = {cid: tuple(v) for cid, v in stored.items() if isinstance(v, list) and len(v) == 2}
+        text = prof["title"] + (f"   S/N {prof['serial']}" if prof["serial"] else "") + \
+            (f"   FW {prof['firmware']}" if prof["firmware"] else "")
+        warn = prof.get("warning")
+        self.conn_lbl[k].config(text=(warn + "  " if warn else "") + text[:110],
+                                foreground="green" if prof["matched"] and not warn else "orange")
+        if k == "dmm":
+            self.dmm_sig = None
+        self.apply_profile(k)
+        self.refresh_caps_view()
+        self.save_config()
+        self.set_status(f"{NAMES[k]}: {prof['title']}")
+
+    def apply_profile(self, k):
+        """Fill the function lists in the GUI from the instrument's profile (minus what failed verification)."""
+        prof = self.profiles[k]
+        ok = lambda cid: self.cap_ok(k, cid)   # noqa: E731
+        if k == "dmm":
+            self.dmm_funcs = [f for f in prof["funcs"] if ok("fn:" + f["key"])] or prof["funcs"]
+            self.dmm_cb_fn.config(values=[f["label"] for f in self.dmm_funcs])
+            self.dmm_fn_changed()
+        elif k == "scope":
+            self.scope_apply_profile(prof)
+        elif k == "gen":
+            waves = [w for w in prof["waves"] if ok("wave:" + w)] or ["SINE"]
+            for c in (1, 2):
+                self.gen_cb_wave[c].config(values=waves)
+                if self.gen_vars[c]["wave"].get() not in waves:
+                    self.gen_vars[c]["wave"].set(waves[0])
+                self.gen_wave_changed(c)
+
+    def profile_of(self, k):
+        return self.profiles.get(k) or self.all_profiles[k]
+
+    def verified_of(self, k):
+        """Verification results for a tree key: the connected instrument's own, or (in the full list) those of the
+        connected instrument when it is this very model."""
+        if k in self.profiles:
+            return self.verified.get(k, {})
+        kind = self.all_kind[k]
+        conn, mine = self.profiles[kind], self.all_profiles[k]
+        if kind in self.dev and conn.get("flavor") == mine.get("flavor") and \
+                conn["model"].upper().replace(" ", "") == mine["model"].upper().replace(" ", ""):
+            return self.verified.get(kind, {})
+        return {}
+
+    def insert_instrument(self, parent, k, text, opened):
+        tree = self.tree
+        prof = self.profile_of(k)
+        ver = self.verified_of(k)
+        tree.insert(parent, "end", iid=k, text=text, open=opened)
+        groups = {}
+        for cap in prof["caps"]:
+            g = groups.get(cap["group"])
+            if g is None:
+                g = f"{k}|g|{cap['group']}"
+                tree.insert(k, "end", iid=g, text=cap["group"], open=False)
+                groups[cap["group"]] = g
+            st = P.cap_status(prof, ver, cap)
+            r = ver.get(cap["id"])
+            status = {"ok": "✓ verified", "failed": "✗ not supported",
+                      "unverified": "· not verified" if not r else "· unverified"}[st]
+            iid = f"{k}|c|{cap['id']}"
+            tree.insert(g, "end", iid=iid, text=cap["label"], values=(status, cap["gui"], r[1] if r else ""))
+            self.cap_index[iid] = (k, cap)
+
+    def not_connected_keys(self):
+        """Supported models that are not connected (a scope family counts as connected when that scope is)."""
+        out = []
+        for k, prof in self.all_profiles.items():
+            kind = self.all_kind[k]
+            if kind in self.dev and self.profiles[kind].get("flavor") == prof.get("flavor"):
+                continue
+            out.append(k)
+        return out
+
+    def refresh_caps_view(self):
+        tree = self.tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        self.cap_index = {}
+        tree.insert("", "end", iid="sec_conn", text="Connected devices", open=True)
+        shown = 0
+        for k, label, _ in INSTRUMENTS:
+            if k in self.dev:
+                self.insert_instrument("sec_conn", k, f"{label}: {self.profiles[k]['title']}", True)
+                shown += 1
+        if not shown:
+            tree.insert("sec_conn", "end", iid="conn_none",
+                        text="(nothing connected yet: use the Connection tab)")
+        tree.insert("", "end", iid="sec_all", text="Not connected (click to open the list of other supported instruments)",
+                    open=False)
+        for k in self.not_connected_keys():
+            self.insert_instrument("sec_all", k, f"{self.all_label[k]}: {self.all_profiles[k]['title']}", False)
+
+    def describe(self, iid):
+        """Full text for a row of the Instruments tree (shown below the list and as a hover pop-up)."""
+        if iid == "sec_conn":
+            return "The instruments that are connected right now, with their functions. Verify tests them."
+        if iid == "sec_all":
+            return "Instruments this program supports that are not connected right now, with the functions they offer."
+        if iid in self.cap_index:
+            k, cap = self.cap_index[iid]
+            r = self.verified_of(k).get(cap["id"])
+            st = P.cap_status(self.profile_of(k), self.verified_of(k), cap)
+            lines = [f"{cap['label']}", f"Group: {cap['group']}", f"Where in this program: {cap['gui']}",
+                     "Status: " + {"ok": "verified on the instrument", "failed": "not supported by the instrument",
+                                   "unverified": "not verified"}[st]]
+            if cap["tests"]:
+                lines.append("Test: " + "; ".join(t["cmd"] for t in cap["tests"]))
+            else:
+                lines.append("No automatic test: it would change an output or state, so it is not verified.")
+            if cap["soft"]:
+                lines.append("Command syntax is from memory, not the manual: a failure here only means 'unverified'.")
+            if r:
+                lines.append(f"Result: {r[1]}")
+            if cap.get("note"):
+                lines.append(cap["note"])
+            return "\n".join(lines)
+        parts = iid.split("|")
+        k = parts[0]
+        if k not in self.profiles and k not in self.all_profiles:
+            return ""
+        prof = self.profile_of(k)
+        if len(parts) > 1:      # a group row
+            names = [c["label"] for c in prof["caps"] if c["group"] == parts[2]]
+            return f"{parts[2]}:\n" + "\n".join("  " + n for n in names)
+        return "\n".join([prof["title"], prof["idn"] or "(reference list, not connected)"] + prof["notes"])
+
+    def inst_select(self, _ev=None):
+        sel = self.tree.selection()
+        if sel:
+            self.inst_info.set(self.describe(sel[0]))
+
+    def build_inst(self, tab):
+        self.inst_info = tk.StringVar(value="Connect the instruments, then press 'Verify all' to test on the "
+                                            "instruments themselves which functions they accept.")
+        bar = ttk.Frame(tab)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Verify connected instruments…", command=self.inst_verify_all).pack(side="left", padx=3)
+        ttk.Button(bar, text="Verify selected instrument…", command=self.inst_verify_selected).pack(side="left", padx=3)
+        ttk.Button(bar, text="Save list…", command=self.inst_save_list).pack(side="left", padx=3)
+        ttk.Button(bar, text="Refresh", command=self.refresh_caps_view).pack(side="left", padx=3)
+        frame = ttk.Frame(tab)
+        frame.pack(fill="both", expand=True, pady=6)
+        self.tree = ttk.Treeview(frame, columns=("status", "gui", "detail"), show="tree headings", height=22)
+        self.tree.heading("#0", text="Instrument / group / function")
+        self.tree.heading("status", text="Status")
+        self.tree.heading("gui", text="Where in this program")
+        self.tree.heading("detail", text="Detail")
+        self.tree.column("#0", width=420)
+        self.tree.column("status", width=120)
+        self.tree.column("gui", width=260)
+        self.tree.column("detail", width=300)
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self.inst_select)
+        self.tree_tip = TreeTip(self.tree, self.describe)
+        ttk.Label(tab, textvariable=self.inst_info, justify="left", wraplength=1050).pack(fill="x", pady=4)
+        ttk.Label(tab, text="Functions marked 'not supported' after a verification are hidden from the lists in the "
+                            "other tabs. The result is remembered per instrument (model + serial number). "
+                            "'Console only' functions are available in the Console tab.",
+                  foreground="gray", wraplength=1050, justify="left").pack(fill="x")
+
+    def inst_verify_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showerror("Cannot do that", "Select an instrument (or one of its functions) in the list.")
+            return
+        k = sel[0].split("|")[0]
+        if k not in self.dev:
+            messagebox.showerror("Cannot do that", "Select a connected instrument (under 'Connected devices').")
+            return
+        self.inst_verify([k])
+
+    def inst_verify_all(self):
+        self.inst_verify(list(self.dev))
+
+    @ui_guard
+    def inst_verify(self, keys):
+        keys = [k for k in keys if k in self.dev]
+        if not keys:
+            raise RuntimeError("Connect an instrument first (Connection tab).")
+        if self.sweep_running:
+            raise RuntimeError("A sweep is running. Wait for it to finish.")
+        names = ", ".join(NAMES[k] for k in keys)
+        if not messagebox.askyesno(
+                "Verify functions",
+                f"Test every function of: {names}\n\nThe instruments are asked to switch function / type / mode "
+                "briefly and are then put back (the multimeter stays on its last tested function). Power-supply "
+                "and generator outputs are never touched.\n\nTakes about a minute. Continue?"):
+            return
+
+        def work():
+            res = {}
+            for k in keys:
+                with self.locks[k]:
+                    inst = self.dev[k]
+                    old = inst.inst.timeout
+                    inst.inst.timeout = 3000
+                    try:
+                        def prog(i, n, label, k=k):
+                            self.q.put(lambda: self.set_status(f"Verifying {NAMES[k]}: {i}/{n}  {label}"))
+                        res[k] = P.run_caps(inst, self.profiles[k], prog)
+                    finally:
+                        inst.inst.timeout = old
+            return res
+
+        def done(res, err):
+            if err:
+                self.set_status(f"Verification failed: {err}")
+                return
+            bad = 0
+            for k, r in res.items():
+                self.verified[k] = r
+                self.verified_store[self.sig_key(self.profiles[k])] = {cid: [v[0], v[1]] for cid, v in r.items()}
+                bad += sum(1 for v in r.values() if v[0] is False)
+                self.apply_profile(k)
+            self.dmm_sig = None
+            self.refresh_caps_view()
+            self.save_config()
+            self.set_status(f"Verification done: {bad} function(s) not supported by the instruments." if bad
+                            else "Verification done: everything that could be tested is supported.")
+        self.set_status("Verifying…")
+        self.run_bg(work, done)
+
+    @ui_guard
+    def inst_save_list(self):
+        fn = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text", "*.txt")],
+                                          initialfile=f"instruments_{datetime.now():%Y%m%d}.txt")
+        if not fn:
+            return
+        L = [f"Instrument functions, {datetime.now():%Y-%m-%d %H:%M}", ""]
+        conn = [(k, label) for k, label, _ in INSTRUMENTS if k in self.dev]
+        L += ["CONNECTED DEVICES" if conn else "CONNECTED DEVICES: none", ""]
+        for pass_name, items in (("c", conn), ("a", [(k, self.all_label[k]) for k in self.not_connected_keys()])):
+            if pass_name == "a":
+                L += ["NOT CONNECTED", ""]
+            for k, label in items:
+                self.write_list_block(L, k, label)
+        with open(fn, "w", encoding="utf-8") as f:
+            f.write("\n".join(L))
+        self.set_status(f"Saved {fn}")
+
+    def write_list_block(self, L, k, label):
+        prof = self.profile_of(k)
+        ver = self.verified_of(k)
+        L += [f"== {label}: {prof['title']}", f"   IDN: {prof['idn'] or '(not connected)'}"]
+        L += [f"   note: {n}" for n in prof["notes"]]
+        for cap in prof["caps"]:
+            st = {"ok": "verified", "failed": "NOT SUPPORTED", "unverified": "not verified"}[
+                P.cap_status(prof, ver, cap)]
+            L.append(f"   [{st:>13}] {cap['group']} / {cap['label']}   ({cap['gui']})")
+        L.append("")
+
+    # ---------------- console ----------------
+    def build_console(self, tab):
+        self.con_inst = tk.StringVar(value=NAMES["scope"])
+        self.con_cmd = tk.StringVar()
+        self.con_check = tk.BooleanVar(value=True)
+        top = ttk.Frame(tab)
+        top.pack(fill="x")
+        ttk.Label(top, text="Instrument").pack(side="left")
+        ttk.Combobox(top, textvariable=self.con_inst, values=[NAMES[k] for k, _, _ in INSTRUMENTS],
+                     state="readonly", width=28).pack(side="left", padx=6)
+        e = ttk.Entry(top, textvariable=self.con_cmd, width=60)
+        e.pack(side="left", padx=6)
+        e.bind("<Return>", lambda ev: self.console_send())
+        e.bind("<Up>", lambda ev: self.console_hist(-1))
+        e.bind("<Down>", lambda ev: self.console_hist(1))
+        ttk.Button(top, text="Send", command=self.console_send).pack(side="left", padx=2)
+        ttk.Button(top, text="Query", command=lambda: self.console_send("query")).pack(side="left", padx=2)
+        ttk.Button(top, text="Write", command=lambda: self.console_send("write")).pack(side="left", padx=2)
+        ttk.Button(top, text="Clear", command=self.console_clear).pack(side="left", padx=2)
+        ttk.Checkbutton(tab, text="Check the instrument for errors after a write (*ESR?)",
+                        variable=self.con_check).pack(anchor="w", pady=4)
+        self.con_log = tk.Text(tab, height=30, state="disabled")
+        self.con_log.pack(fill="both", expand=True)
+        ttk.Label(tab, text="Enter sends the line: a query when it contains '?', otherwise a write. Up / Down recall "
+                            "earlier commands. This reaches every function of the instruments, also the ones that "
+                            "have no control in the other tabs (e.g. SDM: CALCulate:..., SDG: C1:MDWV ..., "
+                            "scope: CURSor:..., HARDCopy:...). Be careful with the power supply and generator "
+                            "outputs.", foreground="gray", wraplength=1050, justify="left").pack(fill="x", pady=4)
+
+    def con_add(self, text):
+        self.con_log.config(state="normal")
+        self.con_log.insert("end", text + "\n")
+        self.con_log.see("end")
+        self.con_log.config(state="disabled")
+
+    def console_clear(self):
+        self.con_log.config(state="normal")
+        self.con_log.delete("1.0", "end")
+        self.con_log.config(state="disabled")
+
+    def console_hist(self, d):
+        if not self.con_history:
+            return
+        self.con_pos = max(0, min(len(self.con_history), self.con_pos + d))
+        self.con_cmd.set(self.con_history[self.con_pos] if self.con_pos < len(self.con_history) else "")
+
+    @ui_guard
+    def console_send(self, mode=None):
+        cmd = self.con_cmd.get().strip()
+        if not cmd:
+            return
+        k = next(kk for kk, _, _ in INSTRUMENTS if NAMES[kk] == self.con_inst.get())
+        self.need(k)
+        if not self.con_history or self.con_history[-1] != cmd:
+            self.con_history.append(cmd)
+        self.con_pos = len(self.con_history)
+        is_q = (mode == "query") or (mode is None and "?" in cmd)
+        check = self.con_check.get()
+
+        def work():
+            with self.locks[k]:
+                inst = self.dev[k]
+                if is_q:
+                    return inst.query(cmd), None
+                if check:
+                    inst.write("*CLS")
+                inst.write(cmd)
+                time.sleep(0.2)
+                return None, (P.esr_errors(inst) if check else None)
+
+        def done(res, err):
+            self.con_add(f"{k}> {cmd}")
+            if err:
+                self.con_add(f"    ERROR: {err}")
+            else:
+                reply, errs = res
+                if is_q:
+                    self.con_add("    " + str(reply)[:4000].replace("\n", "\n    "))
+                else:
+                    self.con_add("    sent" + (f"; instrument reports: {', '.join(errs)}" if errs else
+                                               ("; no errors" if errs == [] else "")))
+            self.con_cmd.set("")
+        self.run_bg(work, done)
+
+    # ---------------- helpers for sending command lists ----------------
+    @staticmethod
+    def esr_note(inst):
+        time.sleep(0.2)
+        errs = P.esr_errors(inst)
+        return f"  (the instrument reported: {', '.join(errs)})" if errs else ""
+
+    def send_cmds(self, key, cmds, ok_text, pause=0.1, after=0.0, check=True, on_ok=None):
+        """Write a list of SCPI commands in the background and report errors the instrument flags."""
+        self.need(key)
+
+        def work():
+            with self.locks[key]:
+                inst = self.dev[key]
+                if check:
+                    inst.write("*CLS")
+                for c in cmds:
+                    inst.write(c)
+                    time.sleep(pause)
+                if after:
+                    time.sleep(after)
+                return self.esr_note(inst) if check else ""
+
+        def done(note, err):
+            if err:
+                self.set_status(f"Error: {err}")
+                return
+            if on_ok:
+                on_ok()
+            self.set_status(ok_text + (note or ""))
+        self.run_bg(work, done)
+
     # ---------------- power supply tab ----------------
+    PSU_TRACK = {"Independent": 0, "Series": 1, "Parallel": 2}
+
     def build_psu(self, tab):
         self.psu_vars = {c: {"v": self.pvar(f"psu{c}_v", "5.000"), "i": self.pvar(f"psu{c}_i", "0.100")}
                          for c in (1, 2)}
         self.psu_rb = {c: (tk.StringVar(value="—"), tk.StringVar(value="—")) for c in (1, 2)}
         self.psu_live = tk.BooleanVar(value=False)
+        self.psu_track = self.pvar("psu_track", "Independent")
 
         big = ("TkDefaultFont", 22)
         for col, c in enumerate((1, 2)):
@@ -732,6 +1189,24 @@ class App(tk.Tk):
             ttk.Label(f, text="Measured").grid(row=3, column=0, sticky="w", pady=(12, 0))
             ttk.Label(f, textvariable=self.psu_rb[c][0], font=big).grid(row=4, column=0, columnspan=2, sticky="w")
             ttk.Label(f, textvariable=self.psu_rb[c][1], font=big).grid(row=5, column=0, columnspan=2, sticky="w")
+
+        f3 = ttk.LabelFrame(tab, text="Channel 3 and tracking", padding=10)
+        f3.grid(row=0, column=2, sticky="nw")
+        ttk.Label(f3, text="CH3 (fixed 2.5 / 3.3 / 5 V, 3.2 A; the voltage is chosen with the switch on the "
+                           "front panel)", wraplength=230, justify="left").grid(row=0, column=0, columnspan=2,
+                                                                                  sticky="w")
+        b3 = ttk.Frame(f3)
+        b3.grid(row=1, column=0, columnspan=2, sticky="w", pady=6)
+        ttk.Button(b3, text="CH3 ON", command=lambda: self.psu_ch3(True)).pack(side="left", padx=2)
+        ttk.Button(b3, text="CH3 OFF", command=lambda: self.psu_ch3(False)).pack(side="left", padx=2)
+        ttk.Label(f3, text="Mode").grid(row=2, column=0, sticky="w", pady=(12, 3))
+        ttk.Combobox(f3, textvariable=self.psu_track, values=list(self.PSU_TRACK), state="readonly",
+                     width=12).grid(row=2, column=1, sticky="w", padx=6, pady=(12, 3))
+        ttk.Button(f3, text="Set mode", command=self.psu_set_track).grid(row=3, column=0, sticky="w")
+        ttk.Label(f3, text="Series: CH1 + CH2 in series (CH1 settings rule both). Parallel: both channels give "
+                           "the current of CH1. Switch the outputs off before changing the mode.",
+                  wraplength=230, justify="left", foreground="gray").grid(row=4, column=0, columnspan=2,
+                                                                          sticky="w", pady=4)
 
         ttk.Button(tab, text="Read now", command=self.psu_read_clicked).grid(row=1, column=0, sticky="w", pady=10)
         ttk.Checkbutton(tab, text="Live", variable=self.psu_live).grid(row=1, column=1, sticky="w")
@@ -799,75 +1274,292 @@ class App(tk.Tk):
                 self.set_status(f"PSU CH{ch} output {'ON' if on else 'OFF'}")
         self.run_bg(work, done)
 
+    @ui_guard
+    def psu_ch3(self, on):
+        self.need("psu")
+
+        def work():
+            with self.locks["psu"]:
+                self.dev["psu"].ch3(on)
+
+        def done(res, err):
+            if err:
+                self.set_status(f"Error: {err}")
+            else:
+                self.note_applied(("psu", 3), out=on)
+                self.set_status(f"PSU CH3 output {'ON' if on else 'OFF'} (the supply gives no error if it ignores "
+                                "this: check the output LED)")
+        self.run_bg(work, done)
+
+    @ui_guard
+    def psu_set_track(self):
+        self.need("psu")
+        name = self.psu_track.get()
+        mode = self.PSU_TRACK[name]
+        self.save_config()
+
+        def work():
+            with self.locks["psu"]:
+                self.dev["psu"].track(mode)
+
+        def done(res, err):
+            if err:
+                self.set_status(f"Error: {err}")
+            else:
+                self.note_applied(("psu", "track"), mode=name)
+                self.set_status(f"PSU mode: {name} (check the tracking LEDs on the supply)")
+        self.run_bg(work, done)
+
     # ---------------- multimeter tab ----------------
     def build_dmm(self, tab):
-        self.dmm_fn = self.pvar("dmm_fn", "DC voltage")
+        pv = self.pvar
+        self.dmm_funcs = list(self.profiles["dmm"]["funcs"])
+        self.dmm_fn = pv("dmm_fn", "DC voltage")
+        self.dmm_range = pv("dmm_range", "Auto")
+        self.dmm_speed = pv("dmm_speed", P.NPLC_CHOICES[1][0])
+        self.dmm_imp = pv("dmm_imp", P.IMP_CHOICES[0][0])
+        self.dmm_null = pv("dmm_null", False)
+        self.dmm_sensor = pv("dmm_sensor", "Type K")
+        self.dmm_tunit = pv("dmm_tunit", P.TEMP_UNITS[0][0])
         self.dmm_val = tk.StringVar(value="—")
+        self.dmm_stats = tk.StringVar(value="")
         self.dmm_live = tk.BooleanVar(value=False)
-        ttk.Label(tab, text="Function").grid(row=0, column=0, sticky="w", pady=4)
-        ttk.Combobox(tab, textvariable=self.dmm_fn, values=list(DMM_FUNCS), state="readonly",
-                     width=16).grid(row=0, column=1, sticky="w")
-        ttk.Label(tab, textvariable=self.dmm_val, font=("TkDefaultFont", 40)).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=20)
-        ttk.Button(tab, text="Read now", command=self.dmm_read_clicked).grid(row=2, column=0, sticky="w")
-        ttk.Checkbutton(tab, text="Live", variable=self.dmm_live).grid(row=2, column=1, sticky="w")
-        ttk.Label(tab, text="Auto-range readings can take a second or two.", foreground="gray").grid(
-            row=3, column=0, columnspan=3, sticky="w", pady=8)
-        self.start_live(self.dmm_live, "dmm",
-                        lambda: functools.partial(self.dmm_read, self.dmm_fn.get()), self.dmm_update, 800)
 
-    def dmm_read(self, fn):
-        method, unit = DMM_FUNCS[fn]
+        w = {}
+        ttk.Label(tab, text="Function").grid(row=0, column=0, sticky="w", pady=4)
+        self.dmm_cb_fn = ttk.Combobox(tab, textvariable=self.dmm_fn, values=[f["label"] for f in self.dmm_funcs],
+                                      state="readonly", width=28)
+        self.dmm_cb_fn.grid(row=0, column=1, sticky="w", padx=6)
+        self.dmm_cb_fn.bind("<<ComboboxSelected>>", lambda ev: self.dmm_fn_changed())
+        rows = (("Range", "range", self.dmm_range), ("Speed", "speed", self.dmm_speed),
+                ("Input impedance", "imp", self.dmm_imp), ("Sensor", "sensor", self.dmm_sensor),
+                ("Temperature unit", "tunit", self.dmm_tunit))
+        for r, (label, key, var) in enumerate(rows, start=1):
+            ttk.Label(tab, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            w[key] = ttk.Combobox(tab, textvariable=var, state="readonly", width=18)
+            w[key].grid(row=r, column=1, sticky="w", padx=6)
+        w["speed"].config(values=[l for l, _ in P.NPLC_CHOICES])
+        w["imp"].config(values=[l for l, _ in P.IMP_CHOICES])
+        w["tunit"].config(values=[l for l, _ in P.TEMP_UNITS])
+        w["null"] = ttk.Checkbutton(tab, text="Relative (null): subtract the first reading",
+                                    variable=self.dmm_null)
+        w["null"].grid(row=6, column=0, columnspan=2, sticky="w", pady=3)
+        self.dmm_w = w
+        ttk.Label(tab, textvariable=self.dmm_val, font=("TkDefaultFont", 40)).grid(
+            row=7, column=0, columnspan=4, sticky="w", pady=14)
+        bar = ttk.Frame(tab)
+        bar.grid(row=8, column=0, columnspan=4, sticky="w")
+        ttk.Button(bar, text="Apply to DMM", command=self.dmm_apply).pack(side="left", padx=2)
+        ttk.Button(bar, text="Read now", command=self.dmm_read_clicked).pack(side="left", padx=2)
+        ttk.Checkbutton(bar, text="Live", variable=self.dmm_live).pack(side="left", padx=8)
+        ttk.Button(bar, text="Reset statistics", command=self.dmm_reset_stats).pack(side="left", padx=2)
+        ttk.Label(tab, textvariable=self.dmm_stats, font="TkFixedFont").grid(
+            row=9, column=0, columnspan=4, sticky="w", pady=6)
+        ttk.Label(tab, text="The settings are sent to the DMM when you press Apply and automatically before a "
+                            "reading when they changed. Slow speed (10 PLC) and auto-range make readings take "
+                            "a second or more. Statistics (min / max / mean) are counted here, from the readings "
+                            "you take.", foreground="gray", wraplength=700, justify="left").grid(
+            row=10, column=0, columnspan=4, sticky="w")
+        self.dmm_fn_changed()
+        self.start_live(self.dmm_live, "dmm", lambda: functools.partial(self.dmm_read, self.dmm_settings()),
+                        self.dmm_update, 800)
+
+    def dmm_func(self):
+        label = self.dmm_fn.get()
+        for f in self.dmm_funcs:
+            if f["label"] == label:
+                return f
+        return self.dmm_funcs[0]
+
+    def dmm_fn_changed(self):
+        f = self.dmm_func()
+        self.dmm_fn.set(f["label"])
+        w = self.dmm_w
+        ranges = ["Auto"] + [l for l, _ in f.get("ranges", [])]
+        if f.get("inrange"):
+            w["range"].config(values=ranges)
+        else:
+            w["range"].config(values=ranges)
+        if self.dmm_range.get() not in ranges:
+            self.dmm_range.set("Auto")
+        sensors = [l for l, _ in f.get("sensors", [])]
+        if sensors:
+            w["sensor"].config(values=sensors)
+            if self.dmm_sensor.get() not in sensors:
+                self.dmm_sensor.set(sensors[0])
+        ok = lambda cid: self.cap_ok("dmm", cid)   # noqa: E731
+        on = {"range": bool(f.get("ranges")), "speed": bool(f.get("nplc")) and ok("speed"),
+              "imp": bool(f.get("imp")) and ok("imp"), "sensor": bool(sensors),
+              "tunit": bool(f.get("temp")) and ok("tunit")}
+        for key, enabled in on.items():
+            w[key].config(state="readonly" if enabled else "disabled")
+        w["null"].config(state="normal" if f.get("null") and ok("null") else "disabled")
+        self.dmm_sig = None
+
+    def dmm_unit(self, f):
+        if f.get("temp"):
+            return self.dmm_tunit.get()
+        return f["unit"]
+
+    def dmm_settings(self):
+        f = self.dmm_func()
+        ok = lambda cid: self.cap_ok("dmm", cid)   # noqa: E731
+        nplc = dict(P.NPLC_CHOICES).get(self.dmm_speed.get()) if f.get("nplc") and ok("speed") else None
+        imp = dict(P.IMP_CHOICES).get(self.dmm_imp.get()) if f.get("imp") and ok("imp") else None
+        null = bool(self.dmm_null.get()) and bool(f.get("null")) and ok("null")
+        tunit = self.dmm_tunit.get() if f.get("temp") and ok("tunit") else None
+        cmds = P.dmm_commands(f, self.dmm_range.get(), nplc, imp, null, self.dmm_sensor.get(), tunit)
+        return {"func": f, "cmds": cmds, "sig": tuple(cmds), "unit": self.dmm_unit(f)}
+
+    def dmm_read(self, st):
         with self.locks["dmm"]:
-            return getattr(self.dev["dmm"], method)(), unit
+            d = self.dev["dmm"]
+            if st["sig"] != self.dmm_sig:
+                d.write("*CLS")
+                d.send(st["cmds"])
+                self.dmm_sig = st["sig"]
+                time.sleep(0.1)
+            return d.read(), st["unit"], st["func"]["label"]
+
+    def dmm_reset_stats(self):
+        self.dmm_stat = None
+        self.dmm_stats.set("")
 
     def dmm_update(self, res):
-        self.dmm_val.set(eng(res[0], res[1]))
+        v, unit = res[0], res[1]
+        self.dmm_val.set(eng(v, unit))
+        if isinstance(v, float) and not math.isnan(v) and abs(v) < 9e37:
+            st = self.dmm_stat
+            if st is None or st["fn"] != res[2]:
+                st = self.dmm_stat = {"fn": res[2], "n": 0, "sum": 0.0, "min": v, "max": v}
+            st["n"] += 1
+            st["sum"] += v
+            st["min"], st["max"] = min(st["min"], v), max(st["max"], v)
+            self.dmm_stats.set(f"n={st['n']}  min {eng(st['min'], unit)}  max {eng(st['max'], unit)}  "
+                               f"mean {eng(st['sum'] / st['n'], unit)}")
 
     @ui_guard
     def dmm_read_clicked(self):
-        self.read_once("dmm", lambda: functools.partial(self.dmm_read, self.dmm_fn.get()), self.dmm_update)
+        self.read_once("dmm", lambda: functools.partial(self.dmm_read, self.dmm_settings()), self.dmm_update)
+
+    @ui_guard
+    def dmm_apply(self):
+        self.need("dmm")
+        st = self.dmm_settings()
+        self.save_config()
+
+        def work():
+            with self.locks["dmm"]:
+                d = self.dev["dmm"]
+                d.write("*CLS")
+                d.send(st["cmds"])
+                self.dmm_sig = st["sig"]
+                return self.esr_note(d)
+        self.run_bg(work, lambda note, err: self.set_status(
+            f"Error: {err}" if err else f"DMM: {st['func']['label']} configured" + (note or "")))
 
     # ---------------- generator tab ----------------
+    GEN_FIELDS = {   # which entry fields exist for which waveform
+        "freq": ("SINE", "SQUARE", "RAMP", "PULSE"), "amp": ("SINE", "SQUARE", "RAMP", "PULSE"),
+        "off": ("SINE", "SQUARE", "RAMP", "PULSE", "NOISE", "DC"),
+        "ph": ("SINE", "SQUARE", "RAMP"), "duty": ("SQUARE",), "sym": ("RAMP",),
+        "width": ("PULSE",), "rise": ("PULSE",), "fall": ("PULSE",), "std": ("NOISE",),
+    }
+
     def build_gen(self, tab):
-        self.gen_vars = {c: {"wave": self.pvar(f"gen{c}_wave", "SINE"), "freq": self.pvar(f"gen{c}_freq", "1000"),
-                             "amp": self.pvar(f"gen{c}_amp", "1.0"), "off": self.pvar(f"gen{c}_off", "0"),
-                             "load": self.pvar(f"gen{c}_load", "Hi-Z")} for c in (1, 2)}
+        pv = self.pvar
+        defaults = {"wave": "SINE", "freq": "1000", "amp": "1.0", "off": "0", "load": "Hi-Z", "ph": "0",
+                    "duty": "50", "sym": "50", "width": "0.0002", "rise": "1e-7", "fall": "1e-7", "std": "0.1",
+                    "pol": "Normal"}
+        self.gen_vars = {c: {k: pv(f"gen{c}_{k}", d) for k, d in defaults.items()} for c in (1, 2)}
+        self.gen_cb_wave, self.gen_ent = {}, {c: {} for c in (1, 2)}
+        rows = (("freq", "Frequency (Hz)"), ("amp", "Amplitude (Vpp)"), ("off", "Offset (V)  [noise: mean]"),
+                ("ph", "Phase (°)"), ("duty", "Duty (%)"), ("sym", "Symmetry (%)"), ("width", "Pulse width (s)"),
+                ("rise", "Rise time (s)"), ("fall", "Fall time (s)"), ("std", "Noise std. dev. (V)"))
         for col, c in enumerate((1, 2)):
             g = self.gen_vars[c]
             f = ttk.LabelFrame(tab, text=f"Channel {c}", padding=10)
             f.grid(row=0, column=col, sticky="nw", padx=(0, 12))
             ttk.Label(f, text="Waveform").grid(row=0, column=0, sticky="w", pady=4)
-            ttk.Combobox(f, textvariable=g["wave"], values=["SINE", "SQUARE", "RAMP"], state="readonly",
-                         width=10).grid(row=0, column=1, sticky="w", padx=6)
-            for r, (label, key) in enumerate((("Frequency (Hz)", "freq"), ("Amplitude (Vpp)", "amp"),
-                                              ("Offset (V)", "off")), start=1):
-                ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=4)
-                ttk.Entry(f, textvariable=g[key], width=14).grid(row=r, column=1, sticky="w", padx=6)
-            ttk.Label(f, text="Load").grid(row=4, column=0, sticky="w", pady=4)
+            cb = ttk.Combobox(f, textvariable=g["wave"], values=list(P.GEN_WAVES), state="readonly", width=10)
+            cb.grid(row=0, column=1, sticky="w", padx=6)
+            cb.bind("<<ComboboxSelected>>", lambda ev, c=c: self.gen_wave_changed(c))
+            self.gen_cb_wave[c] = cb
+            for r, (key, label) in enumerate(rows, start=1):
+                ttk.Label(f, text=label).grid(row=r, column=0, sticky="w", pady=2)
+                e = ttk.Entry(f, textvariable=g[key], width=14)
+                e.grid(row=r, column=1, sticky="w", padx=6)
+                self.gen_ent[c][key] = e
+            r = len(rows) + 1
+            ttk.Label(f, text="Load").grid(row=r, column=0, sticky="w", pady=3)
             ttk.Combobox(f, textvariable=g["load"], values=["Hi-Z", "50 Ω"], state="readonly",
-                         width=8).grid(row=4, column=1, sticky="w", padx=6)
+                         width=8).grid(row=r, column=1, sticky="w", padx=6)
+            ttk.Label(f, text="Polarity").grid(row=r + 1, column=0, sticky="w", pady=3)
+            ttk.Combobox(f, textvariable=g["pol"], values=["Normal", "Inverted"], state="readonly",
+                         width=8).grid(row=r + 1, column=1, sticky="w", padx=6)
             bar = ttk.Frame(f)
-            bar.grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
+            bar.grid(row=r + 2, column=0, columnspan=2, sticky="w", pady=8)
             ttk.Button(bar, text="Apply", command=lambda c=c: self.gen_apply(c)).pack(side="left", padx=2)
             ttk.Button(bar, text="Output ON", command=lambda c=c: self.gen_out(c, True)).pack(side="left", padx=2)
             ttk.Button(bar, text="Output OFF", command=lambda c=c: self.gen_out(c, False)).pack(side="left", padx=2)
-        ttk.Label(tab, text="Settings for both channels are saved automatically and restored at start-up; "
-                            "outputs are never switched on automatically.", foreground="gray").grid(
+            self.gen_wave_changed(c)
+        ttk.Label(tab, text="Only the fields that belong to the chosen waveform are active. Settings for both "
+                            "channels are saved automatically and restored at start-up; outputs are never "
+                            "switched on automatically. Modulation, sweep, burst and arbitrary waves: use the "
+                            "Console tab.", foreground="gray", wraplength=700, justify="left").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=8)
+
+    def gen_wave_changed(self, c):
+        wt = self.gen_vars[c]["wave"].get()
+        for key, e in self.gen_ent[c].items():
+            e.config(state="normal" if wt in self.GEN_FIELDS[key] else "disabled")
 
     def gen_values(self, ch):
         g = self.gen_vars[ch]
-        return dict(ch=ch, wt=g["wave"].get(),
-                    f=num(g["freq"], f"C{ch} frequency", 1e-6, 30e6),
-                    a=num(g["amp"], f"C{ch} amplitude", 0.002, 20),
-                    o=num(g["off"], f"C{ch} offset", -10, 10),
-                    hiz=g["load"].get() == "Hi-Z")
+        wt = g["wave"].get()
+        p = dict(ch=ch, wt=wt, hiz=g["load"].get() == "Hi-Z", inv=g["pol"].get() == "Inverted",
+                 f=1000.0, a=1.0, o=0.0, ph=0.0, duty=50.0, sym=50.0, width=1e-3, rise=1e-7, fall=1e-7, std=0.1)
+        n = lambda key, label, lo, hi: num(g[key], f"C{ch} {label}", lo, hi)   # noqa: E731
+        if wt in self.GEN_FIELDS["freq"]:
+            p["f"] = n("freq", "frequency", 1e-6, 30e6)
+            p["a"] = n("amp", "amplitude", 0.002, 20)
+        p["o"] = n("off", "offset", -10, 10)
+        if wt in self.GEN_FIELDS["ph"]:
+            p["ph"] = n("ph", "phase", 0, 360)
+        if wt == "SQUARE":
+            p["duty"] = n("duty", "duty", 0.01, 99.99)
+        if wt == "RAMP":
+            p["sym"] = n("sym", "symmetry", 0, 100)
+        if wt == "PULSE":
+            p["width"] = n("width", "pulse width", 1e-8, 1e3)
+            p["rise"] = n("rise", "rise time", 1e-8, 1e3)
+            p["fall"] = n("fall", "fall time", 1e-8, 1e3)
+        if wt == "NOISE":
+            p["std"] = n("std", "noise std. dev.", 0, 10)
+        return p
 
     @staticmethod
     def gen_send(g, p):
-        g.write(f"C{p['ch']}:BSWV WVTP,{p['wt']},FRQ,{p['f']},AMP,{p['a']},OFST,{p['o']}")
-        g.write(f"C{p['ch']}:OUTP LOAD,{'HZ' if p['hiz'] else '50'}")
+        g.write(f"C{p['ch']}:BSWV {P.gen_bswv(p)}")
+        g.write(f"C{p['ch']}:OUTP LOAD,{'HZ' if p['hiz'] else '50'},PLRT,{'INVT' if p.get('inv') else 'NOR'}")
+
+    @staticmethod
+    def gen_extra_text(p):
+        wt = p.get("wt")
+        bits = []
+        if wt in ("SINE", "SQUARE", "RAMP") and p.get("ph"):
+            bits.append(f"phase {p['ph']:g}°")
+        if wt == "SQUARE" and "duty" in p:
+            bits.append(f"duty {p['duty']:g} %")
+        if wt == "RAMP" and "sym" in p:
+            bits.append(f"symmetry {p['sym']:g} %")
+        if wt == "PULSE" and "width" in p:
+            bits.append(f"width {eng(p['width'], 's')}, rise {eng(p['rise'], 's')}, fall {eng(p['fall'], 's')}")
+        if wt == "NOISE" and "std" in p:
+            bits.append(f"std. dev. {p['std']:g} V")
+        if p.get("inv"):
+            bits.append("inverted")
+        return ", ".join(bits)
 
     @ui_guard
     def gen_apply(self, ch):
@@ -877,14 +1569,17 @@ class App(tk.Tk):
 
         def work():
             with self.locks["gen"]:
-                self.gen_send(self.dev["gen"], p)
+                g = self.dev["gen"]
+                g.write("*CLS")
+                self.gen_send(g, p)
+                return self.esr_note(g)
 
-        def done(res, err):
+        def done(note, err):
             if err:
                 self.set_status(f"Error: {err}")
             else:
                 self.note_applied(("gen", ch), **p)
-                self.set_status(f"Generator C{ch}: {p['wt']} {eng(p['f'], 'Hz')}, {p['a']:g} Vpp")
+                self.set_status(f"Generator C{ch}: {p['wt']} {eng(p['f'], 'Hz')}, {p['a']:g} Vpp" + (note or ""))
         self.run_bg(work, done)
 
     @ui_guard
@@ -897,15 +1592,17 @@ class App(tk.Tk):
             with self.locks["gen"]:
                 g = self.dev["gen"]
                 if on:
+                    g.write("*CLS")
                     self.gen_send(g, p)
                 g.output(ch, on, hiz=p["hiz"])
+                return self.esr_note(g) if on else ""
 
-        def done(res, err):
+        def done(note, err):
             if err:
                 self.set_status(f"Error: {err}")
             else:
                 self.note_applied(("gen", ch), out=on, **(p if on else {}))
-                self.set_status(f"Generator C{ch} output {'ON' if on else 'OFF'}")
+                self.set_status(f"Generator C{ch} output {'ON' if on else 'OFF'}" + (note or ""))
         self.run_bg(work, done)
 
     # ---------------- scope tab ----------------
@@ -927,9 +1624,31 @@ class App(tk.Tk):
         self.sc_vdiv = {c: pv(f"sc_vdiv{c}", eng(0.2, "V")) for c in (1, 2)}
         self.sc_coup = {c: pv(f"sc_coup{c}", "DC") for c in (1, 2)}
         self.sc_tdiv = pv("sc_tdiv", eng(1e-3, "s"))
+        self.sc_probe = {c: pv(f"sc_probe{c}", "(keep)") for c in (1, 2)}
+        self.sc_inv = {c: pv(f"sc_inv{c}", "(keep)") for c in (1, 2)}
+        self.sc_bwl = {c: pv(f"sc_bwl{c}", "(keep)") for c in (1, 2)}
+        self.sc_vpos = {c: pv(f"sc_vpos{c}", "") for c in (1, 2)}
+        self.sc_hpos = pv("sc_hpos", "")
+        self.tr_type = pv("tr_type", "Edge")
+        self.tr_src = pv("tr_src", "CH1")
+        self.tr_slope = pv("tr_slope", "RISe")
+        self.tr_coup = pv("tr_coup", "DC")
+        self.tr_mode = pv("tr_mode", "AUTO")
+        self.tr_level = pv("tr_level", "")
+        self.tr_hold = pv("tr_hold", "")
+        self.tr_pw = pv("tr_pw", "1 ms")
+        self.tr_pol = pv("tr_pol", "POSitive")
+        self.tr_when = pv("tr_when", "EQual")
+        self.tr_state = tk.StringVar(value="")
+        self.aq_mode = pv("aq_mode", "Sample")
+        self.aq_avg = pv("aq_avg", "16")
+        self.aq_persist = pv("aq_persist", "(keep)")
+        self.aq_style = pv("aq_style", "(keep)")
+        self.aq_format = pv("aq_format", "(keep)")
         self.cur_mode = pv("cur_mode", "Off")
         self.cur_src = pv("cur_src", "CH1")
         self.cur_vars = {k: tk.StringVar(value="") for k in ("x1", "x2", "y1", "y2")}
+        self.cur_exp = {}   # k -> power of ten (in base units) of the digit chosen with the mouse
         self.cur_text = tk.StringVar(value="")
 
         body = ttk.Frame(tab)
@@ -952,55 +1671,72 @@ class App(tk.Tk):
         ttk.Button(ar, text="Autorange CH2", command=lambda: self.scope_autorange(2)).pack(side="left", padx=3)
         tbl = ttk.Frame(pm)
         tbl.pack(fill="x", pady=8)
+        self.sc_cb_type = []
         for c, h in enumerate(("Slot", "Channel", "Measurement", "Value")):
             ttk.Label(tbl, text=h, font=("TkDefaultFont", 10, "bold")).grid(row=0, column=c, sticky="w", padx=4)
         for i in range(len(SCOPE_DEFAULT_SLOTS)):
             ttk.Label(tbl, text=str(i + 1)).grid(row=i + 1, column=0, sticky="w", padx=4)
             ttk.Combobox(tbl, textvariable=self.sc_slot_ch[i], values=["CH1", "CH2", "MATH"], state="readonly",
                          width=6).grid(row=i + 1, column=1, padx=4, pady=1)
-            ttk.Combobox(tbl, textvariable=self.sc_slot_type[i], values=[l for _, l, _ in SCOPE_MEAS],
-                         state="readonly", width=10).grid(row=i + 1, column=2, padx=4, pady=1)
+            cbt = ttk.Combobox(tbl, textvariable=self.sc_slot_type[i], values=[l for _, l, _ in SCOPE_MEAS],
+                               state="readonly", width=10)
+            cbt.grid(row=i + 1, column=2, padx=4, pady=1)
+            self.sc_cb_type.append(cbt)
             ttk.Label(tbl, textvariable=self.sc_slot_val[i], width=14, font=("TkDefaultFont", 11)).grid(
                 row=i + 1, column=3, sticky="w", padx=4)
 
-        # ---- Setup page (volts/div, coupling, time/div)
+        # ---- Setup page (vertical / horizontal)
         ps = ttk.Frame(nb, padding=8)
         nb.add(ps, text="Setup")
-        for c, h in enumerate(("", "Volts/div", "Coupling")):
-            ttk.Label(ps, text=h, font=("TkDefaultFont", 10, "bold")).grid(row=0, column=c, sticky="w", padx=6)
+        heads = ("", "Volts/div", "Coupling", "Probe", "Invert", "BW limit", "Position (div)")
+        for c, h in enumerate(heads):
+            ttk.Label(ps, text=h, font=("TkDefaultFont", 10, "bold")).grid(row=0, column=c, sticky="w", padx=4)
         for r, ch in enumerate((1, 2), start=1):
-            ttk.Label(ps, text=f"CH{ch}").grid(row=r, column=0, sticky="w", padx=6, pady=3)
+            ttk.Label(ps, text=f"CH{ch}").grid(row=r, column=0, sticky="w", padx=4, pady=3)
             ttk.Combobox(ps, textvariable=self.sc_vdiv[ch], values=VDIV_LABELS, state="readonly",
-                         width=9).grid(row=r, column=1, padx=6)
+                         width=9).grid(row=r, column=1, padx=4)
             ttk.Combobox(ps, textvariable=self.sc_coup[ch], values=["DC", "AC", "GND"], state="readonly",
-                         width=6).grid(row=r, column=2, padx=6)
-        ttk.Label(ps, text="Time/div").grid(row=3, column=0, sticky="w", padx=6, pady=(10, 3))
-        self.sc_tdiv_cb = ttk.Combobox(ps, textvariable=self.sc_tdiv, values=TDIV_LABELS, state="readonly",
-                                       width=9)
-        self.sc_tdiv_cb.grid(row=3, column=1, padx=6, pady=(10, 3))
+                         width=6).grid(row=r, column=2, padx=4)
+            ttk.Combobox(ps, textvariable=self.sc_probe[ch], values=["(keep)", "1", "10", "20", "50", "100", "500",
+                                                                      "1000"], state="readonly",
+                         width=6).grid(row=r, column=3, padx=4)
+            ttk.Combobox(ps, textvariable=self.sc_inv[ch], values=["(keep)", "Off", "On"], state="readonly",
+                         width=6).grid(row=r, column=4, padx=4)
+            ttk.Combobox(ps, textvariable=self.sc_bwl[ch], values=["(keep)", "Off", "On"], state="readonly",
+                         width=6).grid(row=r, column=5, padx=4)
+            ttk.Entry(ps, textvariable=self.sc_vpos[ch], width=8).grid(row=r, column=6, padx=4)
+        ttk.Label(ps, text="Time/div").grid(row=3, column=0, sticky="w", padx=4, pady=(10, 3))
+        ttk.Combobox(ps, textvariable=self.sc_tdiv, values=TDIV_LABELS, state="readonly",
+                     width=9).grid(row=3, column=1, padx=4, pady=(10, 3))
+        ttk.Label(ps, text="Horizontal position").grid(row=3, column=2, columnspan=2, sticky="e", padx=4,
+                                                       pady=(10, 3))
+        ttk.Entry(ps, textvariable=self.sc_hpos, width=10).grid(row=3, column=4, padx=4, pady=(10, 3))
         bb = ttk.Frame(ps)
-        bb.grid(row=4, column=0, columnspan=3, sticky="w", pady=10)
+        bb.grid(row=4, column=0, columnspan=7, sticky="w", pady=10)
         ttk.Button(bb, text="Apply to scope", command=self.scope_setup_apply).pack(side="left", padx=3)
         ttk.Button(bb, text="Read from scope", command=self.scope_setup_read).pack(side="left", padx=3)
-        ttk.Label(ps, text="Tip: press 'Read from scope' first so these boxes match the scope. The V/div the "
-                           "scope accepts depends on its probe setting (TDS with x10 probe: 20 mV to 50 V; SDS: 2 mV to "
-                           "10 V times the probe factor). The scope's "
-                           "actual V/div, coupling, probe, time/div and trigger are read at every capture and "
-                           "written into saved pictures.", foreground="gray", wraplength=330,
-                  justify="left").grid(row=5, column=0, columnspan=3, sticky="w")
+        ttk.Label(ps, text="'(keep)' and empty boxes leave that setting alone. Press 'Read from scope' first so "
+                           "the boxes match the scope. Probe is the attenuation (10 = x10 probe); the V/div "
+                           "the scope accepts depends on it. Horizontal position is in seconds (e.g. 2 ms). "
+                           "The scope's actual settings are read at every capture and written into saved "
+                           "pictures.", foreground="gray", wraplength=520,
+                  justify="left").grid(row=5, column=0, columnspan=7, sticky="w")
 
         # ---- Math / FFT page
         pmath = ttk.Frame(nb, padding=8)
         nb.add(pmath, text="Math / FFT")
         ttk.Label(pmath, text="Operation").grid(row=0, column=0, sticky="w", pady=3)
-        ttk.Combobox(pmath, textvariable=self.sc_math_op, values=["Off", "CH1+CH2", "CH1-CH2", "CH2-CH1", "FFT"],
-                     state="readonly", width=10).grid(row=0, column=1, sticky="w", padx=6)
+        self.sc_cb_math = ttk.Combobox(pmath, textvariable=self.sc_math_op,
+                                       values=["Off", "CH1+CH2", "CH1-CH2", "CH2-CH1", "FFT"],
+                                       state="readonly", width=10)
+        self.sc_cb_math.grid(row=0, column=1, sticky="w", padx=6)
         ttk.Label(pmath, text="FFT source").grid(row=1, column=0, sticky="w", pady=3)
         ttk.Combobox(pmath, textvariable=self.sc_math_src, values=["CH1", "CH2"], state="readonly",
                      width=10).grid(row=1, column=1, sticky="w", padx=6)
         ttk.Label(pmath, text="Window").grid(row=2, column=0, sticky="w", pady=3)
-        ttk.Combobox(pmath, textvariable=self.sc_math_win, values=["Hanning", "Flattop", "Rectangular"],
-                     state="readonly", width=12).grid(row=2, column=1, sticky="w", padx=6)
+        self.sc_cb_win = ttk.Combobox(pmath, textvariable=self.sc_math_win,
+                                      values=["Hanning", "Flattop", "Rectangular"], state="readonly", width=12)
+        self.sc_cb_win.grid(row=2, column=1, sticky="w", padx=6)
         ttk.Button(pmath, text="Apply to scope", command=self.scope_math_apply).grid(
             row=3, column=0, columnspan=2, sticky="w", pady=8)
         zf = ttk.LabelFrame(pmath, text="FFT zoom", padding=6)
@@ -1015,10 +1751,82 @@ class App(tk.Tk):
                      state="readonly", width=6).grid(row=2, column=1, padx=6)
         ttk.Label(zf, text="Position (div)").grid(row=3, column=0, sticky="w", pady=2)
         ttk.Entry(zf, textvariable=self.sc_fft_vpos, width=8).grid(row=3, column=1, padx=6)
-        ttk.Label(pmath, text="Tektronix: sent with 'Apply to scope' and before each math capture.\n"
-                              "Siglent SDS: math and FFT are computed on the PC from the captured\n"
-                              "waveforms (the FFT zoom boxes are not used).",
-                  foreground="gray", justify="left").grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Label(pmath, text="Sent with 'Apply to scope' and before each math capture.",
+                  foreground="gray").grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+
+        # ---- Trigger page
+        self.trigger_cbs = []
+        pt = ttk.Frame(nb, padding=8)
+        nb.add(pt, text="Trigger")
+        r = 0
+        for label, var, vals, attr in (
+                ("Type", self.tr_type, ["Edge", "Pulse width"], "tr_cb_type"),
+                ("Source", self.tr_src, ["CH1", "CH2", "EXT", "EXT5", "LINE"], "tr_cb_src"),
+                ("Slope (edge)", self.tr_slope, ["RISe", "FALL"], None),
+                ("Coupling (edge)", self.tr_coup, ["DC", "AC", "HFRej", "LFRej", "NOISErej"], "tr_cb_coup"),
+                ("Mode", self.tr_mode, ["AUTO", "NORMal"], None)):
+            ttk.Label(pt, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            cb = ttk.Combobox(pt, textvariable=var, values=vals, state="readonly", width=11)
+            cb.grid(row=r, column=1, sticky="w", padx=6)
+            self.trigger_cbs.append((var, cb))
+            if attr:
+                setattr(self, attr, cb)
+            r += 1
+        for label, var in (("Level (V, empty = keep)", self.tr_level), ("Holdoff (s, empty = keep)", self.tr_hold)):
+            ttk.Label(pt, text=label).grid(row=r, column=0, sticky="w", pady=2)
+            ttk.Entry(pt, textvariable=var, width=13).grid(row=r, column=1, sticky="w", padx=6)
+            r += 1
+        pw = ttk.LabelFrame(pt, text="Pulse width trigger", padding=6)
+        pw.grid(row=r, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Label(pw, text="Width").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Entry(pw, textvariable=self.tr_pw, width=11).grid(row=0, column=1, padx=6)
+        ttk.Label(pw, text="Polarity").grid(row=1, column=0, sticky="w", pady=2)
+        cb = ttk.Combobox(pw, textvariable=self.tr_pol, values=["POSitive", "NEGative"], state="readonly",
+                          width=10)
+        cb.grid(row=1, column=1, padx=6)
+        self.trigger_cbs.append((self.tr_pol, cb))
+        ttk.Label(pw, text="When").grid(row=2, column=0, sticky="w", pady=2)
+        cb = ttk.Combobox(pw, textvariable=self.tr_when, values=["EQual", "NOTEqual", "LESSThan", "MOREThan"],
+                          state="readonly", width=10)
+        cb.grid(row=2, column=1, padx=6)
+        self.trigger_cbs.append((self.tr_when, cb))
+        r += 1
+        tb = ttk.Frame(pt)
+        tb.grid(row=r, column=0, columnspan=2, sticky="w", pady=6)
+        ttk.Button(tb, text="Apply", command=self.scope_trigger_apply).pack(side="left", padx=2)
+        ttk.Button(tb, text="Read", command=self.scope_trigger_read).pack(side="left", padx=2)
+        ttk.Button(tb, text="Level to 50 %", command=self.scope_trigger_50).pack(side="left", padx=2)
+        ttk.Button(tb, text="Force", command=self.scope_trigger_force).pack(side="left", padx=2)
+        r += 1
+        ttk.Label(pt, textvariable=self.tr_state, foreground="gray", wraplength=330,
+                  justify="left").grid(row=r, column=0, columnspan=2, sticky="w")
+
+        # ---- Acquire page
+        pa = ttk.Frame(nb, padding=8)
+        nb.add(pa, text="Acquire")
+        ab = ttk.Frame(pa)
+        ab.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        for text, cmd in (("Run", self.scope_run), ("Stop", self.scope_stop), ("Single", self.scope_single),
+                          ("Autoset", self.scope_autoset)):
+            ttk.Button(ab, text=text, command=cmd).pack(side="left", padx=2)
+        ttk.Label(pa, text="Mode").grid(row=1, column=0, sticky="w", pady=2)
+        self.aq_cb_mode = ttk.Combobox(pa, textvariable=self.aq_mode, values=[l for _, l in P.SCOPE_ACQ_MODES],
+                                       state="readonly", width=12)
+        self.aq_cb_mode.grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(pa, text="Average count").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Combobox(pa, textvariable=self.aq_avg, values=["4", "16", "64", "128"], state="readonly",
+                     width=12).grid(row=2, column=1, sticky="w", padx=6)
+        for r2, (label, var, vals) in enumerate((
+                ("Persistence", self.aq_persist, ["(keep)", "OFF", "1", "2", "5", "INFinite", "AUTO"]),
+                ("Display style", self.aq_style, ["(keep)", "VECtors", "DOTs"]),
+                ("Display format", self.aq_format, ["(keep)", "YT", "XY"])), start=3):
+            ttk.Label(pa, text=label).grid(row=r2, column=0, sticky="w", pady=2)
+            ttk.Combobox(pa, textvariable=var, values=vals, state="readonly", width=12).grid(
+                row=r2, column=1, sticky="w", padx=6)
+        ttk.Button(pa, text="Apply", command=self.scope_acq_apply).grid(row=6, column=0, sticky="w", pady=8)
+        ttk.Label(pa, text="Run / Stop / Single act on the scope's acquisition. A capture stops the scope for a "
+                           "moment and only restarts it if it was running.", foreground="gray", wraplength=330,
+                  justify="left").grid(row=7, column=0, columnspan=2, sticky="w")
 
         # ---- Cursors page (software cursors on the captured plot)
         pc = ttk.Frame(nb, padding=8)
@@ -1035,16 +1843,20 @@ class App(tk.Tk):
         for r, (k, label) in enumerate((("x1", "X1 (time / freq)"), ("x2", "X2"),
                                         ("y1", "Y1 (volts / dB)"), ("y2", "Y2")), start=2):
             ttk.Label(pc, text=label).grid(row=r, column=0, sticky="w", pady=3)
-            e = ttk.Entry(pc, textvariable=self.cur_vars[k], width=16)
+            e = ttk.Entry(pc, textvariable=self.cur_vars[k], width=18)
             e.grid(row=r, column=1, sticky="w", padx=6)
             e.bind("<Return>", lambda ev, k=k: self.cursor_entry(k))
             e.bind("<FocusOut>", lambda ev, k=k: self.cursor_entry(k))
+            e.bind("<ButtonRelease-1>", lambda ev, k=k: self.cursor_click(k, ev))
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                e.bind(seq, lambda ev, k=k: self.cursor_wheel(k, ev))
         ttk.Button(pc, text="Reset cursors", command=self.cursor_reset).grid(
             row=6, column=0, columnspan=2, sticky="w", pady=8)
         ttk.Label(pc, text="Capture a waveform, set the mode, then drag the dashed lines on the plot with the "
                            "mouse, or type exact positions (e.g. 1.5 ms, 2k, 300 mV). With MATH + FFT the "
-                           "cursors move to the FFT plot and read frequency and dB. Cursor values are also "
-                           "written into saved pictures.", foreground="gray", wraplength=330,
+                           "cursors move to the FFT plot and read frequency and dB. For fine adjustment click "
+                           "on a digit in a box and turn the mouse wheel: that digit goes up / down. Cursor "
+                           "values are also written into saved pictures.", foreground="gray", wraplength=330,
                   justify="left").grid(row=7, column=0, columnspan=2, sticky="w")
 
         # ---- right side: capture bar, plot, cursor readout
@@ -1122,32 +1934,9 @@ class App(tk.Tk):
             raise RuntimeError("unexpected reply to 'CURVe?' (not a binary block)")
 
     @staticmethod
-    def read_waveform_siglent(scope, chs, math_expr=None, want_info=True):
-        """Siglent SDS: read CH1/CH2 from one frozen acquisition; math/FFT are computed here."""
-        real = [c for c in chs if c != "MATH"]
-        need = set(real)
-        if "MATH" in chs and math_expr:
-            need |= {int(c) for c in re.findall(r"CH([12])", math_expr.upper())}
-        raw, all_err, info = scope.read_waveforms(sorted(need), want_info=want_info) if need else ({}, {}, {})
-        data = {c: raw[c] for c in real if c in raw}
-        errors = {c: e for c, e in all_err.items() if c in real}
-        if "MATH" in chs:
-            if not math_expr:
-                errors["MATH"] = "no math operation chosen"
-            else:
-                try:
-                    data["MATH"] = soft_math(math_expr, raw)
-                except Exception as e:
-                    miss = [c for c in sorted(need) if c not in raw]
-                    errors["MATH"] = (all_err.get(miss[0]) if miss else None) or str(e)
-        return data, errors, info
-
-    @staticmethod
-    def read_waveform(scope, chs, math_expr=None, fft_cmds=(), want_info=True):
+    def read_waveform(scope, chs, math_expr=None, fft_cmds=()):
         """Returns (data, errors). chs may contain 1, 2 and "MATH"; working channels are returned
         even if another one fails."""
-        if getattr(scope, "kind", "tek") == "siglent":
-            return App.read_waveform_siglent(scope, chs, math_expr, want_info)
         s = scope.inst
         old_timeout = s.timeout
         out, errors, info = {}, {}, {}
@@ -1155,7 +1944,7 @@ class App(tk.Tk):
 
         # scope setup, for the saved pictures (short timeout, gives up after two failures)
         s.timeout = 1500
-        bad = 0 if want_info else 2   # want_info=False skips the (slow) settings queries
+        bad = 0
         time.sleep(0.1)
 
         def tq(key, cmd, conv=float):
@@ -1168,6 +1957,7 @@ class App(tk.Tk):
                 bad += 1
             time.sleep(0.03)
 
+        tq("acq_state", "ACQuire:STATE?", str)
         for c in (1, 2):
             tq(f"vdiv{c}", f"CH{c}:SCAle?")
             tq(f"coup{c}", f"CH{c}:COUPling?", str)
@@ -1253,7 +2043,7 @@ class App(tk.Tk):
                     errors[ch] = str(e)
         finally:
             s.timeout = old_timeout
-            if stopped:
+            if stopped and str(info.get("acq_state", "1")).strip().upper() not in ("0", "STOP"):
                 try:
                     scope.write("ACQuire:STATE RUN")
                 except Exception:
@@ -1282,15 +2072,16 @@ class App(tk.Tk):
     @ui_guard
     def scope_math_apply(self):
         self.need("scope")
+        if self.scope_is_sds():
+            self.set_status("This scope: math / FFT is computed in the PC when you capture (tick 'Math' next to "
+                            "Capture). Nothing needs to be sent to the scope; FFT zoom is not used.")
+            return
         expr = self.math_expr()
         cmds = self.fft_cmds(expr)
-        soft = getattr(self.dev["scope"], "kind", "tek") == "siglent"
 
         def work():
             with self.locks["scope"]:
                 sc = self.dev["scope"]
-                if soft:
-                    return   # nothing to send: math/FFT are computed here from the captured waveforms
                 if expr:
                     sc.write(f'MATH:DEFINE "{expr}"')
                     time.sleep(0.3)
@@ -1300,8 +2091,7 @@ class App(tk.Tk):
                     sc.write("SELect:MATH ON")
                 else:
                     sc.write("SELect:MATH OFF")
-        self.run_bg(work, self.report(f"Scope math: {expr or 'off'}" +
-                                      (" (computed on the PC when you capture)" if soft else "")))
+        self.run_bg(work, self.report(f"Scope math: {expr or 'off'}"))
 
     @ui_guard
     def scope_capture(self):
@@ -1312,17 +2102,22 @@ class App(tk.Tk):
         if self.sc_ch["MATH"].get():
             if not expr:
                 raise ValueError("Choose a math operation (not 'Off') to capture the math waveform.")
-            fft_cmds = self.fft_cmds(expr)
+            fft_cmds = [] if self.scope_is_sds() else self.fft_cmds(expr)
             chs.append("MATH")
         if not chs:
             raise ValueError("Tick CH1, CH2 and/or Math next to 'Waveform capture'.")
-        kind = "FFT" if expr and expr.startswith("FFT") else "time"
+        kind = "FFT" if expr and expr.startswith("FFT") and "MATH" in chs else "time"
+        if self.scope_is_sds():
+            fft_cmds = []
         cap_gui = {"math": expr, "idn": self.idns.get("scope", ""),
                    "fft_zoom": (self.sc_fft_hz.get(), self.sc_fft_hpos.get(), self.sc_fft_vz.get(),
-                                self.sc_fft_vpos.get()) if kind == "FFT" and "MATH" in chs else None}
+                                self.sc_fft_vpos.get()) if kind == "FFT" and "MATH" in chs
+                   and not self.scope_is_sds() else None}
 
         def work():
             with self.locks["scope"]:
+                if self.scope_is_sds():
+                    return self.dev["scope"].capture(chs, expr)
                 return self.read_waveform(self.dev["scope"], chs, expr, fft_cmds)
 
         def done(res, err):
@@ -1389,7 +2184,7 @@ class App(tk.Tk):
             return
         pn, _ = info
         for k, v in self.cur_vars.items():
-            v.set(fmt(self.cur[k], pn["xunit"] if k[0] == "x" else pn["yunit"]))
+            v.set(fmt_fine(self.cur[k], pn["xunit"] if k[0] == "x" else pn["yunit"]))
         self.cur_text.set("\n".join(cursor_readout(pn, self.cur, mode, self.cur_src.get())))
 
     def cursor_reset(self):
@@ -1410,6 +2205,59 @@ class App(tk.Tk):
         except ValueError:
             pass
         self.cursor_refresh()
+
+    def cursor_click(self, k, ev):
+        """Clicking a digit selects it; the mouse wheel then changes just that digit."""
+        e = ev.widget
+        if self.cur_mode.get() == "Off" or not self.cur:
+            return
+        try:
+            if e.selection_present() and e.index("sel.last") - e.index("sel.first") > 1:
+                return    # the user is selecting text, leave it alone
+        except Exception:
+            pass
+        text = e.get()
+        idx = None
+        for i in range(len(text)):
+            bb = e.bbox(i)
+            if bb and bb[0] <= ev.x < bb[0] + bb[2]:
+                idx = i
+                break
+        exp = digit_exponent(text, idx) if idx is not None else None
+        if exp is None:
+            self.cur_exp.pop(k, None)
+            return
+        self.cur_exp[k] = round(exp + math.log10(_unit_scale(text)))
+        e.selection_range(idx, idx + 1)
+        e.icursor(idx)
+
+    def cursor_wheel(self, k, ev):
+        if self.cur_mode.get() == "Off" or not self.cur:
+            return "break"
+        e = ev.widget
+        direction = 1 if getattr(ev, "num", 0) == 4 or getattr(ev, "delta", 0) > 0 else -1
+        text = e.get()
+        try:
+            parse_si(text)
+        except ValueError:
+            return "break"
+        scale = _unit_scale(text)
+        if k in self.cur_exp:
+            exp_abs = self.cur_exp[k]
+        else:    # no digit chosen yet: use the finest one shown
+            exp_abs = round(-len(_NUMTXT.match(text).group(4)) + math.log10(scale))
+            self.cur_exp[k] = exp_abs
+        try:
+            self.cur[k] = parse_si(wheel_step(text, round(exp_abs - math.log10(scale)), direction))
+        except ValueError:
+            return "break"
+        self.cursor_refresh()
+        t2 = e.get()
+        idx = digit_index(t2, round(exp_abs - math.log10(_unit_scale(t2))))
+        if idx is not None:
+            e.selection_range(idx, idx + 1)
+            e.icursor(idx)
+        return "break"
 
     def cursor_move(self, k, pn):
         a = self.cur_lines
@@ -1473,23 +2321,72 @@ class App(tk.Tk):
     @ui_guard
     def scope_setup_apply(self):
         self.need("scope")
-        vals = {c: (lookup(VDIV_BY_LABEL, self.sc_vdiv[c], f"CH{c} volts/div"), self.sc_coup[c].get())
-                for c in (1, 2)}
+        cmds = []
+        for c in (1, 2):
+            v = lookup(VDIV_BY_LABEL, self.sc_vdiv[c], f"CH{c} volts/div")
+            cmds += [f"CH{c}:COUPling {self.sc_coup[c].get()}", f"CH{c}:SCAle {v:g}"]
+            if self.sc_probe[c].get() != "(keep)":
+                cmds.append(f"CH{c}:PROBe {self.sc_probe[c].get()}")
+            for var, name in ((self.sc_inv[c], "INVert"), (self.sc_bwl[c], "BANdwidth")):
+                if var.get() in ("On", "Off"):
+                    cmds.append(f"CH{c}:{name} {var.get().upper()}")
+            if self.sc_vpos[c].get().strip():
+                cmds.append(f"CH{c}:POSition {num(self.sc_vpos[c], f'CH{c} position', -50, 50):g}")
         tdiv = lookup(TDIV_BY_LABEL, self.sc_tdiv, "Time/div")
+        cmds.append(f"HORizontal:MAIn:SCAle {tdiv:.3E}")
+        if self.sc_hpos.get().strip():
+            cmds.append(f"HORizontal:MAIn:POSition {parse_si(self.sc_hpos.get()):.3E}")
+        if self.scope_is_sds():
+            cmds = []
+            for c in (1, 2):
+                v = lookup(VDIV_BY_LABEL, self.sc_vdiv[c], f"CH{c} volts/div")
+                if self.sc_probe[c].get() != "(keep)":
+                    cmds.append(f"C{c}:ATTN {self.sc_probe[c].get()}")
+                cmds += [f"C{c}:CPL {dict(DC='D1M', AC='A1M', GND='GND')[self.sc_coup[c].get()]}",
+                         f"C{c}:VDIV {ma.sds_si(v, 'V')}"]
+                if self.sc_inv[c].get() in ("On", "Off"):
+                    cmds.append(f"C{c}:INVS {self.sc_inv[c].get().upper()}")
+                if self.sc_bwl[c].get() in ("On", "Off"):
+                    cmds.append(f"BWL C{c},{self.sc_bwl[c].get().upper()}")
+                if self.sc_vpos[c].get().strip():
+                    cmds.append(f"C{c}:OFST {ma.sds_si(-num(self.sc_vpos[c], f'CH{c} position', -50, 50) * v, 'V')}")
+            cmds.append(f"TDIV {ma.sds_si(tdiv, 'S')}")
+            if self.sc_hpos.get().strip():
+                cmds.append(f"TRDL {ma.sds_si(parse_si(self.sc_hpos.get()), 'S')}")
         self.save_config()
-
-        def work():
-            with self.locks["scope"]:
-                self.dev["scope"].apply_setup(vals, tdiv)
-        self.run_bg(work, self.report("Scope setup applied (use 'Read from scope' to see what it accepted)"))
+        if not self.scope_is_sds():   # probe first, so the V/div that follows is valid for it
+            cmds.sort(key=lambda c: 0 if ":PROBe" in c else 1)
+        self.send_cmds("scope", cmds, "Scope setup applied (use 'Read from scope' to see what it accepted)",
+                       pause=0.15, after=0.1)
 
     @ui_guard
     def scope_setup_read(self):
         self.need("scope")
 
         def work():
+            res = {}
             with self.locks["scope"]:
-                return self.dev["scope"].read_setup()
+                sc = self.dev["scope"]
+                old = sc.inst.timeout
+                sc.inst.timeout = 1500
+                try:
+                    if isinstance(sc, ma.SDS1000XE):
+                        return sc.read_setup()
+                    qs = []
+                    for c in (1, 2):
+                        qs += [(f"v{c}", f"CH{c}:SCAle?", float), (f"c{c}", f"CH{c}:COUPling?", str),
+                               (f"p{c}", f"CH{c}:PROBe?", float), (f"i{c}", f"CH{c}:INVert?", str),
+                               (f"b{c}", f"CH{c}:BANdwidth?", str), (f"y{c}", f"CH{c}:POSition?", float)]
+                    qs += [("t", "HORizontal:MAIn:SCAle?", float), ("h", "HORizontal:MAIn:POSition?", float)]
+                    for key, cmd, conv in qs:
+                        try:
+                            res[key] = conv(sc.query(cmd))
+                        except Exception:
+                            pass
+                        time.sleep(0.05)
+                finally:
+                    sc.inst.timeout = old
+            return res
 
         def done(res, err):
             if err:
@@ -1498,16 +2395,259 @@ class App(tk.Tk):
             if not res:
                 self.set_status("The scope did not answer. Try again.")
                 return
+            onoff = lambda x: "On" if x.strip().upper() in ("1", "ON") else "Off"   # noqa: E731
             for c in (1, 2):
                 if f"v{c}" in res:
                     self.sc_vdiv[c].set(nearest_label(VDIV_STEPS, VDIV_LABELS, res[f"v{c}"]))
                 if res.get(f"c{c}") in ("AC", "DC", "GND"):
                     self.sc_coup[c].set(res[f"c{c}"])
+                if f"p{c}" in res:
+                    self.sc_probe[c].set(f"{res[f'p{c}']:g}")
+                if f"i{c}" in res:
+                    self.sc_inv[c].set(onoff(res[f"i{c}"]))
+                if f"b{c}" in res:
+                    self.sc_bwl[c].set(onoff(res[f"b{c}"]))
+                if f"y{c}" in res:
+                    self.sc_vpos[c].set(f"{res[f'y{c}']:g}")
             if "t" in res:
                 self.sc_tdiv.set(nearest_label(TDIV_STEPS, TDIV_LABELS, res["t"]))
+            if "h" in res:
+                self.sc_hpos.set(eng(res["h"], "s"))
             self.save_config()
             self.set_status("Scope setup read from the scope.")
         self.run_bg(work, done)
+
+    # ---------------- scope: profile, trigger, acquire ----------------
+    TRIG_TYPES = {"Edge": "EDGE", "Pulse width": "PULse"}
+    ACQ_MODES = {label: scpi for scpi, label in P.SCOPE_ACQ_MODES}
+
+    def scope_is_sds(self):
+        return isinstance(self.dev.get("scope"), ma.SDS1000XE)
+
+    def scope_apply_profile(self, prof):
+        """Limit the scope lists in the GUI to what this scope model has (and what verified OK)."""
+        ok = lambda cid: self.cap_ok("scope", cid)   # noqa: E731
+        has = {c["id"] for c in prof["caps"]}
+        meas = [m for m in SCOPE_MEAS if m[0] in prof["meas"] and ok("meas:" + m[0])] or SCOPE_MEAS
+        labels = [l for _, l, _ in meas]
+        for cb in self.sc_cb_type:
+            cb.config(values=labels)
+        for var in self.sc_slot_type:
+            if var.get() not in labels:
+                var.set(labels[0])
+        ops = [o for o in prof["math_ops"] if "CH3" not in o and "CH4" not in o and ok("math:" + o)]
+        ops = ["Off"] + ops + (["FFT"] if ok("math:FFT") else [])
+        self.sc_cb_math.config(values=ops)
+        if self.sc_math_op.get() not in ops:
+            self.sc_math_op.set("Off")
+        types = [l for scpi, l in P.SCOPE_TRIGGER_TYPES
+                 if scpi in ("EDGE", "PULse") and "trigtype:" + scpi in has and ok("trigtype:" + scpi)]
+        self.tr_cb_type.config(values=types or ["Edge"])
+        if self.tr_type.get() not in (types or ["Edge"]):
+            self.tr_type.set("Edge")
+        srcs = [x for x in prof["trig_sources"] if x in ("CH1", "CH2", "EXT", "EXT5", "LINE")]
+        self.tr_cb_src.config(values=srcs)
+        if self.tr_src.get() not in srcs:
+            self.tr_src.set(srcs[0])
+        modes = [l for scpi, l in P.SCOPE_ACQ_MODES if "acq:" + scpi in has and ok("acq:" + scpi)] or ["Sample"]
+        coups = ["DC", "AC", "HFRej", "LFRej"] + ([] if prof.get("flavor") == "sds" else ["NOISErej"])
+        self.tr_cb_coup.config(values=coups)
+        if self.tr_coup.get() not in coups:
+            self.tr_coup.set("DC")
+        wins = prof.get("windows", ["Hanning", "Flattop", "Rectangular"])
+        self.sc_cb_win.config(values=wins)
+        if self.sc_math_win.get() not in wins:
+            self.sc_math_win.set(wins[0])
+        self.aq_cb_mode.config(values=modes)
+        if self.aq_mode.get() not in modes:
+            self.aq_mode.set(modes[0])
+
+    @ui_guard
+    def scope_trigger_apply(self):
+        self.need("scope")
+        ty = self.tr_type.get()
+        if ty not in self.TRIG_TYPES:
+            raise ValueError("Trigger type: pick a value from the list")
+        src = self.tr_src.get()
+        if self.scope_is_sds():
+            return self.sds_trigger_apply(ty, src)
+        pre = "TRIGger:MAIn:EDGE" if ty == "Edge" else "TRIGger:MAIn:PULse"
+        cmds = [f"TRIGger:MAIn:TYPe {self.TRIG_TYPES[ty]}", f"{pre}:SOUrce {src}"]
+        if ty == "Edge":
+            cmds += [f"{pre}:SLOpe {self.tr_slope.get()}", f"{pre}:COUPling {self.tr_coup.get()}"]
+        else:
+            cmds += [f"{pre}:WIDth:WIDth {parse_si(self.tr_pw.get()):.3E}",
+                     f"{pre}:WIDth:POLarity {self.tr_pol.get()}", f"{pre}:WIDth:WHEN {self.tr_when.get()}"]
+        cmds.append(f"TRIGger:MAIn:MODe {self.tr_mode.get()}")
+        if self.tr_level.get().strip() and src not in ("EXT", "EXT5", "LINE"):
+            cmds.append(f"TRIGger:MAIn:LEVel {parse_si(self.tr_level.get()):g}")
+        if self.tr_hold.get().strip():
+            cmds.append(f"TRIGger:MAIn:HOLDOff:VALue {parse_si(self.tr_hold.get()):.3E}")
+        self.save_config()
+        self.send_cmds("scope", cmds, "Trigger applied", pause=0.15, after=0.1)
+
+    def sds_trigger_apply(self, ty, src):
+        if ty != "Edge":
+            raise ValueError("Only edge triggers are in the GUI for this scope. Use the Console tab for others.")
+        sr = {"CH1": "C1", "CH2": "C2", "CH3": "C3", "CH4": "C4", "EXT": "EX", "EXT5": "EX5", "LINE": "LINE"}[src]
+        hold = f"HT,TI,HV,{ma.sds_si(parse_si(self.tr_hold.get()), 'S')}" if self.tr_hold.get().strip() \
+            else "HT,OFF"
+        cmds = [f"TRSE EDGE,SR,{sr},{hold}"]
+        if sr != "LINE":
+            cmds.append(f"{sr}:TRSL {'POS' if self.tr_slope.get().upper().startswith('RIS') else 'NEG'}")
+        cmds.append(f"{sr}:TRCP {self.tr_coup.get().upper()}")
+        cmds.append(f"TRMD {'AUTO' if self.tr_mode.get().upper().startswith('AUTO') else 'NORM'}")
+        if self.tr_level.get().strip() and sr.startswith("C"):
+            cmds.append(f"{sr}:TRLV {ma.sds_si(parse_si(self.tr_level.get()), 'V')}")
+        self.save_config()
+        self.send_cmds("scope", cmds, "Trigger applied (an empty hold-off box switches hold-off off)",
+                       pause=0.15, after=0.1)
+
+    @ui_guard
+    def scope_trigger_read(self):
+        self.need("scope")
+
+        def work():
+            res = {}
+            with self.locks["scope"]:
+                sc = self.dev["scope"]
+                old = sc.inst.timeout
+                sc.inst.timeout = 1500
+                try:
+                    if isinstance(sc, ma.SDS1000XE):
+                        return sc.read_trigger()
+                    qs = [("type", "TRIGger:MAIn:TYPe?"), ("mode", "TRIGger:MAIn:MODe?"),
+                          ("level", "TRIGger:MAIn:LEVel?"), ("hold", "TRIGger:MAIn:HOLDOff:VALue?"),
+                          ("state", "TRIGger:STATE?")]
+                    ty = None
+                    for key, cmd in qs:
+                        try:
+                            res[key] = sc.query(cmd).strip()
+                            if key == "type":
+                                ty = res[key].upper()
+                        except Exception:
+                            pass
+                        time.sleep(0.05)
+                    pre = "TRIGger:MAIn:PULse" if ty and ty.startswith("PUL") else "TRIGger:MAIn:EDGE"
+                    more = [("src", f"{pre}:SOUrce?")]
+                    if pre.endswith("EDGE"):
+                        more += [("slope", f"{pre}:SLOpe?"), ("coup", f"{pre}:COUPling?")]
+                    else:
+                        more += [("pw", f"{pre}:WIDth:WIDth?"), ("pol", f"{pre}:WIDth:POLarity?"),
+                                 ("when", f"{pre}:WIDth:WHEN?")]
+                    for key, cmd in more:
+                        try:
+                            res[key] = sc.query(cmd).strip()
+                        except Exception:
+                            pass
+                        time.sleep(0.05)
+                finally:
+                    sc.inst.timeout = old
+            return res
+
+        def done(res, err):
+            if err:
+                self.set_status(f"Error: {err}")
+                return
+            if not res:
+                self.set_status("The scope did not answer. Try again.")
+                return
+            up = lambda k: res.get(k, "").upper()   # noqa: E731
+            if up("type").startswith("EDGE"):
+                self.tr_type.set("Edge")
+            elif up("type").startswith("PUL"):
+                self.tr_type.set("Pulse width")
+            if up("mode").startswith("AUTO"):
+                self.tr_mode.set("AUTO")
+            elif up("mode").startswith("NORM"):
+                self.tr_mode.set("NORMal")
+            for key, var, choices in (("src", self.tr_src, ["CH1", "CH2", "EXT5", "EXT", "LINE"]),
+                                      ("slope", self.tr_slope, ["RISE", "FALL"]),
+                                      ("coup", self.tr_coup, ["DC", "AC", "HFREJ", "LFREJ", "NOISEREJ"]),
+                                      ("pol", self.tr_pol, ["POSITIVE", "NEGATIVE"]),
+                                      ("when", self.tr_when, ["NOTEQUAL", "EQUAL", "LESSTHAN", "MORETHAN"])):
+                for c in choices:
+                    if up(key) == c:
+                        cur = [v for v in var_values(var, self) if v.upper() == c]
+                        if cur:
+                            var.set(cur[0])
+                        break
+            for key, var in (("level", self.tr_level), ("hold", self.tr_hold)):
+                try:
+                    var.set(f"{float(res[key]):g}")
+                except (KeyError, ValueError):
+                    pass
+            try:
+                self.tr_pw.set(eng(float(res["pw"]), "s"))
+            except (KeyError, ValueError):
+                pass
+            self.tr_state.set(f"Trigger state: {res['state']}" if "state" in res else "")
+            self.save_config()
+            self.set_status("Trigger read from the scope.")
+        self.run_bg(work, done)
+
+    @ui_guard
+    def scope_trigger_50(self):
+        self.need("scope")
+        self.send_cmds("scope", ["SET50" if self.scope_is_sds() else "TRIGger:MAIn SETLevel"],
+                       "Trigger level set to 50 %", after=0.2)
+
+    @ui_guard
+    def scope_trigger_force(self):
+        self.need("scope")
+        self.send_cmds("scope", ["FRTR" if self.scope_is_sds() else "TRIGger FORCe"], "Trigger forced", after=0.1)
+
+    @ui_guard
+    def scope_run(self):
+        self.need("scope")
+        self.send_cmds("scope", ["TRMD AUTO"] if self.scope_is_sds() else
+                       ["ACQuire:STOPAfter RUNSTop", "ACQuire:STATE RUN"], "Scope running", after=0.1)
+
+    @ui_guard
+    def scope_stop(self):
+        self.need("scope")
+        self.send_cmds("scope", ["STOP" if self.scope_is_sds() else "ACQuire:STATE STOP"], "Scope stopped",
+                       after=0.1)
+
+    @ui_guard
+    def scope_single(self):
+        self.need("scope")
+        self.send_cmds("scope", ["TRMD SINGLE"] if self.scope_is_sds() else
+                       ["ACQuire:STOPAfter SEQuence", "ACQuire:STATE RUN"],
+                       "Single acquisition armed (Stop or Run returns to normal)", after=0.1)
+
+    @ui_guard
+    def scope_autoset(self):
+        if not messagebox.askyesno("Autoset", "Autoset changes the scope's vertical, horizontal and trigger settings. "
+                                      "Continue?"):
+            return
+        self.need("scope")
+        self.send_cmds("scope", ["ASET" if self.scope_is_sds() else "AUTOSet EXECute"], "Autoset done (press 'Read from scope' on the Setup page)",
+                       after=2.0)
+
+    @ui_guard
+    def scope_acq_apply(self):
+        self.need("scope")
+        mode = self.ACQ_MODES.get(self.aq_mode.get())
+        if not mode:
+            raise ValueError("Acquire mode: pick a value from the list")
+        if self.scope_is_sds():
+            name = {scpi: n for scpi, _, n in P.SDS_ACQ_MODES}[mode]
+            if mode == "AVErage":
+                name += f",{int(num(self.aq_avg, 'Average count', 4, 256))}"
+            self.save_config()
+            self.send_cmds("scope", [f"ACQW {name}"], "Acquire mode applied (persistence / display options: use the "
+                                                       "Console for this scope)", pause=0.15, after=0.1)
+            return
+        cmds = [f"ACQuire:MODe {mode}"]
+        if mode == "AVErage":
+            cmds.append(f"ACQuire:NUMAVg {int(num(self.aq_avg, 'Average count', 4, 128))}")
+        for var, cmd in ((self.aq_persist, "DISplay:PERSistence"), (self.aq_style, "DISplay:STYle"),
+                         (self.aq_format, "DISplay:FORMat")):
+            if var.get() != "(keep)":
+                cmds.append(f"{cmd} {var.get()}")
+        self.save_config()
+        self.send_cmds("scope", cmds, "Acquire settings applied", pause=0.15, after=0.1)
 
     # ---------------- saved pictures with all the info ----------------
     def bench_lines(self):
@@ -1675,8 +2815,6 @@ class App(tk.Tk):
         self.fs_ch, self.fs_start, self.fs_stop = pv("fs_ch", "1"), pv("fs_start", "100"), pv("fs_stop", "100000")
         self.fs_pts, self.fs_amp, self.fs_settle = pv("fs_pts", "20"), pv("fs_amp", "1.0"), pv("fs_settle", "0.8")
         self.fs_auto = pv("fs_auto", True)
-        self.fs_method = pv("fs_method", FS_METHODS[0])
-        self.fs_autosettle = pv("fs_autosettle", True)
 
         a = ttk.LabelFrame(tab, text="PSU voltage sweep (DMM or PSU readback)", padding=8)
         a.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
@@ -1691,18 +2829,13 @@ class App(tk.Tk):
         b.grid(row=0, column=1, sticky="nsew")
         for r, (label, var) in enumerate([("Generator channel (1/2)", self.fs_ch), ("Start (Hz)", self.fs_start),
                                           ("Stop (Hz)", self.fs_stop), ("Points (log)", self.fs_pts),
-                                          ("Amplitude (Vpp)", self.fs_amp), ("Settle (s, min if auto)", self.fs_settle)]):
+                                          ("Amplitude (Vpp)", self.fs_amp), ("Settle (s)", self.fs_settle)]):
             ttk.Label(b, text=label).grid(row=r, column=0, sticky="w", pady=2)
             ttk.Entry(b, textvariable=var, width=10).grid(row=r, column=1, padx=6)
-        ttk.Label(b, text="Method").grid(row=6, column=0, sticky="w", pady=2)
-        ttk.Combobox(b, textvariable=self.fs_method, values=FS_METHODS, state="readonly", width=38).grid(
-            row=6, column=1, columnspan=2, padx=6, sticky="w")
         ttk.Checkbutton(b, text="Autorange scope each point (slow)", variable=self.fs_auto).grid(
-            row=7, column=0, columnspan=3, sticky="w")
-        ttk.Checkbutton(b, text="Auto settle time from frequency (settle = min + averaging time)",
-                        variable=self.fs_autosettle).grid(row=8, column=0, columnspan=3, sticky="w")
+            row=6, column=0, columnspan=2, sticky="w")
         ttk.Button(b, text="Start frequency sweep", command=self.start_freq_sweep).grid(
-            row=9, column=0, columnspan=3, pady=6)
+            row=7, column=0, columnspan=2, pady=6)
 
         ctl = ttk.Frame(tab)
         ctl.grid(row=1, column=0, columnspan=2, sticky="ew", pady=6)
@@ -1767,13 +2900,9 @@ class App(tk.Tk):
             load = "Hi-Z" if p.get("hiz") else "50 ohm"
             L += ["Frequency sweep (gen -> DUT -> scope)",
                   f"Generator C{p['ch']}: {p['amp']:g} Vpp, {load} load",
-                  f"{p['start']:g} Hz to {p['stop']:g} Hz, {p['pts']} log points",
-                  "Settle: " + (f"auto, {p['settle']:g} s + averaging time" if p.get("autosettle")
-                                else f"fixed {p['settle']:g} s"),
+                  f"{p['start']:g} Hz to {p['stop']:g} Hz, {p['pts']} log points, settle {p['settle']:g} s",
                   "Scope autorange: " + ("on" if p.get("auto") else "off"),
-                  "Method: " + ("waveform capture + sine fit" if p.get("fit") else "scope measurements"),
-                  "Gain = CH2/CH1 Vpp; phase " + ("CH2-CH1 from sine fit" if p.get("fit")
-                                                  else "from the scope")]
+                  "Gain = CH2/CH1 Vpp; phase from the scope"]
         n_done = len(rows)
         L.append(f"Points: {n_done} of {self.sweep_total}" + ("  (stopped early)" if n_done < self.sweep_total else ""))
         return L
@@ -1852,26 +2981,10 @@ class App(tk.Tk):
                  start=num(self.fs_start, "Start", 1e-3, 30e6), stop=num(self.fs_stop, "Stop", 1e-3, 30e6),
                  pts=int(num(self.fs_pts, "Points", 2, 500)), amp=num(self.fs_amp, "Amplitude", 0.002, 20),
                  settle=num(self.fs_settle, "Settle", 0, 60), auto=self.fs_auto.get(),
-                 fit=self.fs_method.get() == FS_METHODS[1], autosettle=self.fs_autosettle.get(),
                  hiz=self.gen_vars[gch]["load"].get() == "Hi-Z")
         if p["stop"] <= p["start"]:
             raise ValueError("Stop must be greater than Start.")
         self.begin_sweep(lambda: self.freq_sweep_work(p), "Frequency", {"kind": "freq", "params": p})
-
-    def fit_point(self, sc, fr):
-        """Capture CH1+CH2 from one frozen acquisition and sine-fit both. -> (v1_pp, v2_pp, phase_deg)."""
-        err = None
-        for _ in range(2):
-            data, errors, _info = self.read_waveform(sc, [1, 2], want_info=False)
-            if 1 in data and 2 in data:
-                a1, p1, _, _ = sine_fit(*data[1], fr)
-                a2, p2, _, _ = sine_fit(*data[2], fr)
-                ph = (math.degrees(p2 - p1) + 180.0) % 360.0 - 180.0   # CH2 relative to CH1
-                return 2 * a1, 2 * a2, ph
-            err = errors
-        self.q.put(lambda: self.set_status(f"Capture failed at {fr:g} Hz: {err}"))
-        nan = float("nan")
-        return nan, nan, nan
 
     def freq_sweep_work(self, p):
         gen, sc = self.dev["gen"], self.dev["scope"]
@@ -1879,42 +2992,28 @@ class App(tk.Tk):
         freqs = [p["start"] * ratio ** i for i in range(p["pts"])]
         fn, f, w = ma.csv_writer("freq_sweep", ["freq_Hz", "ch1_Vpp", "ch2_Vpp", "gain_dB", "phase_deg"])
         rows = []
-        n_avg = 16
-
-        def settle_for(fr):
-            return ma.settle_time(fr, base=p["settle"], n_avg=n_avg, scope=sc) if p["autosettle"] else p["settle"]
-
         try:
             with self.locks["gen"]:
                 gen.sine(p["ch"], freqs[0], p["amp"])
                 gen.output(p["ch"], True, hiz=p["hiz"])
             with self.locks["scope"]:
-                if p["fit"]:
-                    sc.show_channels(1, 2)
                 sc.setup_channel(1, p["amp"] / 4)
                 sc.setup_channel(2, p["amp"] / 4)
-                sc.set_averaging(n_avg)
-                sc.setup_trigger(1)
+                sc.set_averaging(16)
             for i, fr in enumerate(freqs):
                 if self.stop_evt.is_set():
                     break
-                st = settle_for(fr)
                 with self.locks["gen"]:
                     gen.sine(p["ch"], fr, p["amp"])
                 with self.locks["scope"]:
-                    sc.set_timebase(sc.timebase_for(fr))
-                    time.sleep(st)
+                    sc.set_timebase(ma._nice_timebase(fr))
+                    time.sleep(p["settle"])
                     if p["auto"]:
-                        ar = dict(settle=st) if p["autosettle"] else {}
-                        sc.autorange(1, **ar)
-                        sc.autorange(2, **ar)
-                    sc.trigger_50()
-                    time.sleep(st)
-                    if p["fit"]:
-                        v1, v2, ph = self.fit_point(sc, fr)
-                    else:
-                        v1, v2 = sc.measure(1, "PK2pk"), sc.measure(2, "PK2pk")
-                        ph = sc.measure(2, "PHAse")
+                        sc.autorange(1)
+                        sc.autorange(2)
+                        time.sleep(p["settle"])
+                    v1, v2 = sc.measure(1, "PK2pk"), sc.measure(2, "PK2pk")
+                    ph = sc.measure(2, "PHAse")
                 gain = 20 * math.log10(v2 / v1) if v1 > 0 and v2 > 0 else float("nan")
                 rows.append([fr, v1, v2, gain, ph])
                 w.writerow(rows[-1])

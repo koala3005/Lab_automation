@@ -1,24 +1,47 @@
 {
   "psu": "USB0::0xF4EC::0x1430::SPD3XJFX7R2988::INSTR",
   "dmm": "USB0::0xF4EC::0x1203::SDM34FBD5R3724::INSTR",
-  "gen": "USB0::0xF4ED::0xEE3A::SDG100E2151371::INSTR",
-  "scope": "USB0::0xF4ED::0xEE3A::SDS1EDEC5R0791::INSTR",
+  "gen": "USB0::0xF4EC::0x1103::SDG1XDDQ6R5322::INSTR",
+  "scope": "USB0::0x0699::0x0364::C054573::INSTR",
   "settings": {
     "psu1_v": "5.000",
     "psu1_i": "0.100",
     "psu2_v": "5.000",
     "psu2_i": "0.100",
+    "psu_track": "Independent",
     "dmm_fn": "DC voltage",
+    "dmm_range": "Auto",
+    "dmm_speed": "Medium (1 PLC)",
+    "dmm_imp": "10 M\u03a9",
+    "dmm_null": false,
+    "dmm_sensor": "Type K",
+    "dmm_tunit": "\u00b0C",
     "gen1_wave": "SINE",
     "gen1_freq": "1000",
     "gen1_amp": "1.0",
     "gen1_off": "0",
     "gen1_load": "Hi-Z",
+    "gen1_ph": "0",
+    "gen1_duty": "50",
+    "gen1_sym": "50",
+    "gen1_width": "0.0002",
+    "gen1_rise": "1e-7",
+    "gen1_fall": "1e-7",
+    "gen1_std": "0.1",
+    "gen1_pol": "Normal",
     "gen2_wave": "SINE",
     "gen2_freq": "1000",
     "gen2_amp": "1.0",
     "gen2_off": "0",
     "gen2_load": "Hi-Z",
+    "gen2_ph": "0",
+    "gen2_duty": "50",
+    "gen2_sym": "50",
+    "gen2_width": "0.0002",
+    "gen2_rise": "1e-7",
+    "gen2_fall": "1e-7",
+    "gen2_std": "0.1",
+    "gen2_pol": "Normal",
     "sc_cap1": true,
     "sc_cap2": true,
     "sc_capmath": false,
@@ -44,6 +67,30 @@
     "sc_coup1": "DC",
     "sc_coup2": "DC",
     "sc_tdiv": "250 \u00b5s",
+    "sc_probe1": "(keep)",
+    "sc_probe2": "(keep)",
+    "sc_inv1": "(keep)",
+    "sc_inv2": "(keep)",
+    "sc_bwl1": "(keep)",
+    "sc_bwl2": "(keep)",
+    "sc_vpos1": "",
+    "sc_vpos2": "",
+    "sc_hpos": "",
+    "tr_type": "Edge",
+    "tr_src": "CH1",
+    "tr_slope": "RISe",
+    "tr_coup": "DC",
+    "tr_mode": "AUTO",
+    "tr_level": "",
+    "tr_hold": "",
+    "tr_pw": "1 ms",
+    "tr_pol": "POSitive",
+    "tr_when": "EQual",
+    "aq_mode": "Sample",
+    "aq_avg": "16",
+    "aq_persist": "(keep)",
+    "aq_style": "(keep)",
+    "aq_format": "(keep)",
     "cur_mode": "Time",
     "cur_src": "CH1",
     "ps_ch": "1",
@@ -58,8 +105,162 @@
     "fs_pts": "10",
     "fs_amp": "1.0",
     "fs_settle": "0.8",
-    "fs_auto": true,
-    "fs_method": "Scope measurements (fast)",
-    "fs_autosettle": true
+    "fs_auto": true
+  },
+  "verified": {
+    "scope|TDS 2002B|C054573": {
+      "meas:PK2pk": [
+        true,
+        "ok"
+      ],
+      "meas:CRMs": [
+        true,
+        "ok"
+      ],
+      "meas:MEAN": [
+        true,
+        "ok"
+      ],
+      "meas:FREQuency": [
+        true,
+        "ok"
+      ],
+      "meas:PERIod": [
+        true,
+        "ok"
+      ],
+      "meas:MAXImum": [
+        true,
+        "ok"
+      ],
+      "meas:MINImum": [
+        true,
+        "ok"
+      ],
+      "meas:RISe": [
+        true,
+        "ok"
+      ],
+      "meas:FALL": [
+        true,
+        "ok"
+      ],
+      "meas:PWIdth": [
+        true,
+        "ok"
+      ],
+      "meas:NWIdth": [
+        true,
+        "ok"
+      ],
+      "meas:PHAse": [
+        false,
+        "'MEASUrement:IMMed:TYPe PHAse': command error"
+      ],
+      "slots": [
+        true,
+        "ok"
+      ],
+      "trigtype:EDGE": [
+        true,
+        "ok"
+      ],
+      "trigtype:PULse": [
+        true,
+        "ok"
+      ],
+      "trigtype:VIDeo": [
+        true,
+        "ok"
+      ],
+      "trig:edge": [
+        true,
+        "ok"
+      ],
+      "acq:SAMple": [
+        true,
+        "ok"
+      ],
+      "acq:PEAKdetect": [
+        true,
+        "ok"
+      ],
+      "acq:AVErage": [
+        true,
+        "ok"
+      ],
+      "acq:avg": [
+        true,
+        "ok"
+      ],
+      "acq:run": [
+        true,
+        "ok"
+      ],
+      "probe": [
+        true,
+        "ok"
+      ],
+      "invert": [
+        true,
+        "ok"
+      ],
+      "bwl": [
+        true,
+        "ok"
+      ],
+      "vpos": [
+        true,
+        "ok"
+      ],
+      "hpos": [
+        true,
+        "ok"
+      ],
+      "hview": [
+        true,
+        "ok"
+      ],
+      "persist": [
+        true,
+        "ok"
+      ],
+      "style": [
+        true,
+        "ok"
+      ],
+      "xy": [
+        true,
+        "ok"
+      ],
+      "math:CH1+CH2": [
+        true,
+        "ok"
+      ],
+      "math:CH1-CH2": [
+        true,
+        "ok"
+      ],
+      "math:CH2-CH1": [
+        true,
+        "ok"
+      ],
+      "math:FFT": [
+        true,
+        "ok"
+      ],
+      "curs": [
+        true,
+        "ok"
+      ],
+      "wave": [
+        true,
+        "ok"
+      ],
+      "hardcopy": [
+        true,
+        "ok"
+      ]
+    }
   }
 }

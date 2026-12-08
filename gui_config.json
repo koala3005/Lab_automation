@@ -1,7 +1,7 @@
 {
   "psu": "USB0::0xF4EC::0x1430::SPD3XJFX7R2988::INSTR",
   "dmm": "USB0::0xF4EC::0x1203::SDM34FBD5R3724::INSTR",
-  "gen": "USB0::0xF4EC::0x1103::SDG1XDDQ6R5322::INSTR",
+  "gen": "USB0::0xF4EC::0x1103::SDG1XDCC6R1504::INSTR",
   "scope": "USB0::0x0699::0x0364::C054573::INSTR",
   "settings": {
     "psu1_v": "5.000",

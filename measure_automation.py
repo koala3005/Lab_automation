@@ -44,6 +44,15 @@ RESOURCES = {
     "scope": "USB0::0x0699::0x0368::C000000::INSTR",
 }
 
+#eigen adressen (LAN, serienummers) staan in resources_local.json, komt niet in git.
+import json
+import os
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources_local.json")) as _f:
+        RESOURCES.update({k: v for k, v in json.load(_f).items() if k in RESOURCES})
+except FileNotFoundError:
+    pass
+
 TIMEOUT_MS = 10000
 
 

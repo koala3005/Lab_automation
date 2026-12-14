@@ -26,6 +26,7 @@ from datetime import datetime
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+from tkinter import colorchooser
 
 try:
     import numpy as np
@@ -331,6 +332,32 @@ def cursor_readout(pn, cur, mode, src):
         lines.append(f"Δ{yn} = {fmt(y2 - y1, yu)}")
     return lines
 
+SDS_PRESET = "Siglent SDS (geel / magenta)"
+TDS_PRESET = "Tektronix TDS (geel / cyaan)"
+CUSTOM = "Eigen"
+COLOR_PRESETS = {
+    SDS_PRESET: {1: "#FFD700", 2: "#FF00FF", "MATH": "#00D000"},
+    TDS_PRESET: {1: "#FFD700", 2: "#00E5FF", "MATH": "#FF4040"},
+    "Standaard (oranje / blauw)": {1: "#FF7F0E", 2: "#1F77B4", "MATH": "#2CA02C"},
+}
+WAVE_COLORS = dict(COLOR_PRESETS[SDS_PRESET])   # wordt aangepast door het Display-menu
+WAVE_STYLE = {"dark": True}
+
+
+def style_axes(ax):
+    """Zwarte achtergrond met donkere rasterlijnen, zoals een scope (alleen als dat aan staat)."""
+    if not WAVE_STYLE["dark"]:
+        return
+    ax.set_facecolor("black")
+    ax.grid(True, color="#606060", alpha=0.6)
+    for sp in ax.spines.values():
+        sp.set_color("#808080")
+    leg = ax.get_legend()
+    if leg:
+        leg.get_frame().set_facecolor("black")
+        leg.get_frame().set_edgecolor("#808080")
+        for t in leg.get_texts():
+            t.set_color("white")
 
 def render_wave(fig, data, math_kind=None, rect=(0, 0, 1, 1)):
     """Draw captured waveforms (and FFT) on any Figure. Returns a context describing the panels."""
@@ -355,22 +382,24 @@ def render_wave(fig, data, math_kind=None, rect=(0, 0, 1, 1)):
                             [(1, 1, "s"), (1e-3, 1e3, "ms"), (1e-6, 1e6, "µs"), (0, 1e9, "ns")]
                             if tmax >= lim))
         for ch, (t, v) in chans.items():
-            ax.plot(t * scale, v, label=f"CH{ch}", color="tab:orange" if ch == 1 else "tab:blue", lw=1.2)
+            ax.plot(t * scale, v, label=f"CH{ch}", color=WAVE_COLORS[ch], lw=1.2)
         if math_ is not None and not fft:
-            ax.plot(math_[0] * scale, math_[1], label="Math", color="tab:green", lw=1.2)
+            ax.plot(math_[0] * scale, math_[1], label="Math", color=WAVE_COLORS["MATH"], lw=1.2)
         ax.set_xlabel(f"Time ({unit})")
         ax.set_ylabel("Voltage (V)")
         ax.grid(True, alpha=0.3)
         ax.legend(loc="upper right")
+        style_axes(ax)
         panels["time"] = {"ax": ax, "xscale": scale, "xunit": "s", "yunit": "V", "series": series}
     if axf is not None:
         f, db = math_
         fmax = f[-1] if len(f) else 0
         fscale, funit = (1, "Hz") if fmax < 1e3 else (1e-3, "kHz") if fmax < 1e6 else (1e-6, "MHz")
-        axf.plot(f * fscale, db, color="tab:green", lw=1.2)
+        axf.plot(f * fscale, db, color=WAVE_COLORS["MATH"], lw=1.2)
         axf.set_xlabel(f"Frequency ({funit})")
         axf.set_ylabel("FFT level (dB)")
         axf.grid(True, alpha=0.3)
+        style_axes(axf)
         panels["fft"] = {"ax": axf, "xscale": fscale, "xunit": "Hz", "yunit": "dB", "series": {"MATH": (f, db)}}
     fig.tight_layout(rect=rect)
     return {"panels": panels}
@@ -789,6 +818,11 @@ class App(tk.Tk):
     def on_connected(self, k, idn):
         prof = P.identify(idn, k)
         self.profiles[k] = prof
+        if k == "scope":
+            name = {"sds": SDS_PRESET, "tds": TDS_PRESET}.get(prof.get("flavor"))
+            if name and self.col_preset.get() != CUSTOM:
+                self.col_preset.set(name)
+                self.colors_preset_changed()
         stored = self.verified_store.get(self.sig_key(prof), {})
         self.verified[k] = {cid: tuple(v) for cid, v in stored.items() if isinstance(v, list) and len(v) == 2}
         text = prof["title"] + (f"   S/N {prof['serial']}" if prof["serial"] else "") + \
@@ -1651,6 +1685,13 @@ class App(tk.Tk):
         self.cur_exp = {}   # k -> power of ten (in base units) of the digit chosen with the mouse
         self.cur_text = tk.StringVar(value="")
 
+        self.col_preset = pv("col_preset", SDS_PRESET)
+        self.col_dark = pv("col_dark", True)
+        self.col_hex = {1: pv("col_1", COLOR_PRESETS[SDS_PRESET][1]),
+                        2: pv("col_2", COLOR_PRESETS[SDS_PRESET][2]),
+                        "MATH": pv("col_math", COLOR_PRESETS[SDS_PRESET]["MATH"])}
+        self.col_swatch = {}
+
         body = ttk.Frame(tab)
         body.pack(fill="both", expand=True)
         nb = ttk.Notebook(body)
@@ -1858,6 +1899,28 @@ class App(tk.Tk):
                            "on a digit in a box and turn the mouse wheel: that digit goes up / down. Cursor "
                            "values are also written into saved pictures.", foreground="gray", wraplength=330,
                   justify="left").grid(row=7, column=0, columnspan=2, sticky="w")
+
+        # ---- Display page (kleuren)
+        pd = ttk.Frame(nb, padding=8)
+        nb.add(pd, text="Display")
+        ttk.Label(pd, text="Kleurenschema").grid(row=0, column=0, sticky="w", pady=3)
+        cbp = ttk.Combobox(pd, textvariable=self.col_preset, values=list(COLOR_PRESETS) + [CUSTOM],
+                           state="readonly", width=28)
+        cbp.grid(row=0, column=1, columnspan=2, sticky="w", padx=6)
+        cbp.bind("<<ComboboxSelected>>", self.colors_preset_changed)
+        for r, (key, label) in enumerate(((1, "CH1"), (2, "CH2"), ("MATH", "Math / FFT")), start=1):
+            ttk.Label(pd, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            sw = tk.Label(pd, width=4, background=self.col_hex[key].get(), relief="solid")
+            sw.grid(row=r, column=1, sticky="w", padx=6)
+            ttk.Button(pd, text="Kies…", command=lambda k=key: self.colors_pick(k)).grid(row=r, column=2)
+            self.col_swatch[key] = sw
+        ttk.Checkbutton(pd, text="Zwarte achtergrond (zoals de scope)", variable=self.col_dark,
+                        command=self.colors_apply).grid(row=4, column=0, columnspan=3, sticky="w", pady=8)
+        ttk.Label(pd, text="Bij het verbinden wordt het schema van de scope gekozen, tenzij je 'Eigen' "
+                           "hebt ingesteld. De Math-kleur is een gok, pas die gerust aan naar jouw scope.",
+                  foreground="gray", wraplength=330, justify="left").grid(row=5, column=0, columnspan=3,
+                                                                          sticky="w")
+        self.colors_apply(redraw=False)
 
         # ---- right side: capture bar, plot, cursor readout
         bar = ttk.Frame(right)
@@ -2149,6 +2212,30 @@ class App(tk.Tk):
         self.plot_ctx = render_wave(self.fig_scope, data, math_kind)
         self.cur_lines = {}
         self.cursor_refresh()
+
+    # ---------------- kleuren ----------------
+    def colors_apply(self, redraw=True):
+        for k, v in self.col_hex.items():
+            WAVE_COLORS[k] = v.get()
+            self.col_swatch[k].config(background=v.get())
+        WAVE_STYLE["dark"] = bool(self.col_dark.get())
+        if redraw and self.last_wave:
+            self.plot_wave(self.last_wave, self.last_math_kind)
+
+    def colors_preset_changed(self, *_):
+        preset = COLOR_PRESETS.get(self.col_preset.get())
+        if preset:
+            for k, v in self.col_hex.items():
+                v.set(preset[k])
+        self.colors_apply()
+
+    def colors_pick(self, key):
+        rgb, hexcode = colorchooser.askcolor(color=self.col_hex[key].get(), parent=self,
+                                             title="Kies een kleur")
+        if hexcode:
+            self.col_hex[key].set(hexcode)
+            self.col_preset.set(CUSTOM)
+            self.colors_apply()
 
     # ---------------- software cursors ----------------
     def cursor_panel(self, ctx=None):
@@ -3006,14 +3093,14 @@ class App(tk.Tk):
                 with self.locks["gen"]:
                     gen.sine(p["ch"], fr, p["amp"])
                 with self.locks["scope"]:
-                    sc.set_timebase(ma._nice_timebase(fr))
+                    sc.set_timebase(ma._nice_timebase(fr, mults=sc.TB_MULTS))
                     time.sleep(p["settle"])
                     if p["auto"]:
                         sc.autorange(1)
                         sc.autorange(2)
                         time.sleep(p["settle"])
                     v1, v2 = sc.measure(1, "PK2pk"), sc.measure(2, "PK2pk")
-                    ph = sc.measure(2, "PHAse")
+                    ph = sc.phase(1,2)
                 gain = 20 * math.log10(v2 / v1) if v1 > 0 and v2 > 0 else float("nan")
                 rows.append([fr, v1, v2, gain, ph])
                 w.writerow(rows[-1])

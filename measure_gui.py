@@ -118,7 +118,7 @@ SCOPE_DEFAULT_SLOTS = [(1, "PK2pk"), (1, "FREQuency"), (1, "CRMs"), (2, "PK2pk")
 # ----------------------------------------------------------------------------
 # helpers
 # ----------------------------------------------------------------------------
-def eng(x, unit):
+def eng(x, unit, precision=5):
     """Format a number with an SI prefix."""
     if x is None or (isinstance(x, float) and math.isnan(x)):
         return "—"
@@ -130,15 +130,15 @@ def eng(x, unit):
         return f"0 {unit}"
     for scale, p in [(1e9, "G"), (1e6, "M"), (1e3, "k"), (1, ""), (1e-3, "m"), (1e-6, "µ"), (1e-9, "n")]:
         if abs(x) >= scale:
-            return f"{x / scale:.5g} {p}{unit}"
+            return f"{x / scale:.{precision}g} {p}{unit}"
     return f"{x:.3g} {unit}"
 
 
-def num(var, name, lo=None, hi=None):
+def num(var, name, lo=None, hi=None, si=False):
     """Read a float from a Tk variable (accepts a decimal comma)."""
     raw = str(var.get()).strip().replace(",", ".")
     try:
-        x = float(raw)
+        x = parse_si(raw) if si else float(raw)
     except ValueError:
         raise ValueError(f"{name}: '{raw}' is not a number")
     if (lo is not None and x < lo) or (hi is not None and x > hi):
@@ -192,11 +192,14 @@ def lookup(mapping, var, name):
 
 
 _SI = {"": 1.0, "p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9}
-_SI_RE = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([pnuµmkMG]?)\s*(?:s|Hz|V|dB)?\s*$")
+_SI_RE = re.compile(
+    r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([pnuµmkMG]?)\s*"
+    r"(?:[sS]|[hH][zZ]|[vV]|[dD][bB])?\s*$"
+)
 
 
 def parse_si(text):
-    """'1.5 ms', '2k', '300 mV', '12,5' -> float in base units."""
+    """Parse SI values such as '1.5 ms', '2 kHz', '300 mV', or '12,5'."""
     m = _SI_RE.match(str(text).replace(",", "."))
     if not m:
         raise ValueError(f"'{text}' is not a number")
@@ -208,11 +211,11 @@ def fmt(x, unit):
         return "—"
     if unit == "dB":
         return f"{x:.2f} dB"
-    return eng(x, unit)
+    return eng(x, unit, precision=3)
 
 
-def fmt_fine(x, unit, dec=5):
-    """Fixed number of decimals (so every digit can be scrolled): '1.20000 ms', '-12.3400 dB'."""
+def fmt_fine(x, unit, dec=3):
+    """Fixed number of decimals (so every digit can be scrolled): '1.200 ms', '-12.34 dB'."""
     if x is None or (isinstance(x, float) and math.isnan(x)):
         return "—"
     if unit == "dB":
@@ -361,6 +364,38 @@ def style_axes(ax):
         leg.get_frame().set_edgecolor("#808080")
         for t in leg.get_texts():
             t.set_color("white")
+
+def cursor_link(pn, cur, key, src):
+    """Keep an X/Y cursor pair on the selected waveform."""
+    series = pn["series"].get(src)
+    if series is None:
+        return
+    xs, ys = (np.asarray(values, dtype=float) for values in series)
+    if len(xs) != len(ys):
+        return
+    finite = np.isfinite(xs) & np.isfinite(ys)
+    xs, ys = xs[finite], ys[finite]
+    if not len(xs):
+        return
+    pair = key[1]
+    if key[0] == "x":
+        cur["y" + pair] = float(np.interp(cur[key], xs, ys))
+        return
+
+    target, near_x = cur[key], cur["x" + pair]
+    crossings = []
+    for i in range(len(xs) - 1):
+        x0, x1, y0, y1 = xs[i], xs[i + 1], ys[i], ys[i + 1]
+        if y0 == y1:
+            if target == y0:
+                crossings.append(min(max(near_x, min(x0, x1)), max(x0, x1)))
+        elif min(y0, y1) <= target <= max(y0, y1):
+            crossings.append(x0 + (target - y0) * (x1 - x0) / (y1 - y0))
+    if crossings:
+        cur["x" + pair] = float(min(crossings, key=lambda x: abs(x - near_x)))
+    else:
+        cur["x" + pair] = float(xs[int(np.argmin(np.abs(ys - target)))])
+
 
 def render_wave(fig, data, math_kind=None, rect=(0, 0, 1, 1)):
     """Draw captured waveforms (and FFT) on any Figure. Returns a context describing the panels."""
@@ -1625,11 +1660,9 @@ class App(tk.Tk):
         wt = g["wave"].get()
         p = dict(ch=ch, wt=wt, hiz=g["load"].get() == "Hi-Z", inv=g["pol"].get() == "Inverted",
                  f=1000.0, a=1.0, o=0.0, ph=0.0, duty=50.0, sym=50.0, width=1e-3, rise=1e-7, fall=1e-7, std=0.1)
-        n = lambda key, label, lo, hi: num(g[key], f"C{ch} {label}", lo, hi)   # noqa: E731
+        n = lambda key, label, lo, hi, si=False: num(g[key], f"C{ch} {label}", lo, hi, si)   # noqa: E731
         if wt in self.GEN_FIELDS["freq"]:
-            p["f"] = num(g["freq"], f"C{ch} frequency") * GEN_FUNITS.get(g["funit"].get(), 1.0)
-            if not 1e-6 <= p["f"] <= 30e6:
-                raise ValueError(f"C{ch} frequency: must be between 1 µHz and 30 MHz")
+            p["f"] = n("freq", "frequency", 1e-6, 30e6, si=True)
             p["a"] = n("amp", "amplitude", 0.002, 20)
         p["o"] = n("off", "offset", -10, 10)
         if wt in self.GEN_FIELDS["ph"]:
@@ -1639,9 +1672,9 @@ class App(tk.Tk):
         if wt == "RAMP":
             p["sym"] = n("sym", "symmetry", 0, 100)
         if wt == "PULSE":
-            p["width"] = n("width", "pulse width", 1e-8, 1e3)
-            p["rise"] = n("rise", "rise time", 1e-8, 1e3)
-            p["fall"] = n("fall", "fall time", 1e-8, 1e3)
+            p["width"] = n("width", "pulse width", 1e-8, 1e3, si=True)
+            p["rise"] = n("rise", "rise time", 1e-8, 1e3, si=True)
+            p["fall"] = n("fall", "fall time", 1e-8, 1e3, si=True)
         if wt == "NOISE":
             p["std"] = n("std", "noise std. dev.", 0, 10)
         return p
@@ -1720,6 +1753,7 @@ class App(tk.Tk):
         self.sc_math_op = pv("sc_math_op", "Off")
         self.sc_math_src = pv("sc_math_src", "CH1")
         self.sc_math_win = pv("sc_math_win", "Hanning")
+        self.sc_math_vdiv = pv("sc_math_vdiv", eng(1, "V"))
         self.sc_fft_hz = pv("sc_fft_hz", "X1")
         self.sc_fft_hpos = pv("sc_fft_hpos", "50")
         self.sc_fft_vz = pv("sc_fft_vz", "X1")
@@ -1850,6 +1884,7 @@ class App(tk.Tk):
                                        values=["Off", "CH1+CH2", "CH1-CH2", "CH2-CH1", "FFT"],
                                        state="readonly", width=10)
         self.sc_cb_math.grid(row=0, column=1, sticky="w", padx=6)
+        self.sc_cb_math.bind("<<ComboboxSelected>>", self.scope_math_vdiv_state)
         ttk.Label(pmath, text="FFT source").grid(row=1, column=0, sticky="w", pady=3)
         ttk.Combobox(pmath, textvariable=self.sc_math_src, values=["CH1", "CH2"], state="readonly",
                      width=10).grid(row=1, column=1, sticky="w", padx=6)
@@ -1857,10 +1892,14 @@ class App(tk.Tk):
         self.sc_cb_win = ttk.Combobox(pmath, textvariable=self.sc_math_win,
                                       values=["Hanning", "Flattop", "Rectangular"], state="readonly", width=12)
         self.sc_cb_win.grid(row=2, column=1, sticky="w", padx=6)
+        ttk.Label(pmath, text="Math V/div").grid(row=3, column=0, sticky="w", pady=3)
+        self.sc_math_vdiv_cb = ttk.Combobox(pmath, textvariable=self.sc_math_vdiv, values=VDIV_LABELS,
+                                            state="readonly", width=10)
+        self.sc_math_vdiv_cb.grid(row=3, column=1, sticky="w", padx=6)
         ttk.Button(pmath, text="Apply to scope", command=self.scope_math_apply).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=8)
+            row=4, column=0, columnspan=2, sticky="w", pady=8)
         zf = ttk.LabelFrame(pmath, text="FFT zoom", padding=6)
-        zf.grid(row=4, column=0, columnspan=2, sticky="ew", pady=4)
+        zf.grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
         ttk.Label(zf, text="Horizontal zoom").grid(row=0, column=0, sticky="w", pady=2)
         ttk.Combobox(zf, textvariable=self.sc_fft_hz, values=["X1", "X2", "X5", "X10"], state="readonly",
                      width=6).grid(row=0, column=1, padx=6)
@@ -1871,8 +1910,9 @@ class App(tk.Tk):
                      state="readonly", width=6).grid(row=2, column=1, padx=6)
         ttk.Label(zf, text="Position (div)").grid(row=3, column=0, sticky="w", pady=2)
         ttk.Entry(zf, textvariable=self.sc_fft_vpos, width=8).grid(row=3, column=1, padx=6)
-        ttk.Label(pmath, text="Sent with 'Apply to scope' and before each math capture.",
-                  foreground="gray").grid(row=5, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Label(pmath, text="Math V/div is read on the Setup page; FFT uses its own vertical zoom. "
+                              "Siglent math is computed in the PC.",
+                  foreground="gray").grid(row=6, column=0, columnspan=2, sticky="w", pady=4)
 
         # ---- Trigger page
         self.trigger_cbs = []
@@ -2228,6 +2268,17 @@ class App(tk.Tk):
         return [f"MATH:FFT:HORizontal:SCAle {hz:g}", f"MATH:FFT:HORizontal:POSition {hpos:g}",
                 f"MATH:FFT:VERtical:SCAle {vz:g}", f"MATH:FFT:VERtical:POSition {vpos:g}"]
 
+    def math_cmds(self, expr):
+        cmds = self.fft_cmds(expr)
+        if expr and not expr.startswith("FFT"):
+            vdiv = lookup(VDIV_BY_LABEL, self.sc_math_vdiv, "Math volts/div")
+            cmds.append(f"MATH:VERTical:SCAle {vdiv:.3E}")
+        return cmds
+
+    def scope_math_vdiv_state(self, *_):
+        state = "disabled" if self.scope_is_sds() or self.sc_math_op.get() == "FFT" else "readonly"
+        self.sc_math_vdiv_cb.configure(state=state)
+
     @ui_guard
     def scope_math_apply(self):
         self.need("scope")
@@ -2236,7 +2287,8 @@ class App(tk.Tk):
                             "Capture). Nothing needs to be sent to the scope; FFT zoom is not used.")
             return
         expr = self.math_expr()
-        cmds = self.fft_cmds(expr)
+        cmds = self.math_cmds(expr)
+        self.save_config()
 
         def work():
             with self.locks["scope"]:
@@ -2261,7 +2313,7 @@ class App(tk.Tk):
         if self.sc_ch["MATH"].get():
             if not expr:
                 raise ValueError("Choose a math operation (not 'Off') to capture the math waveform.")
-            fft_cmds = [] if self.scope_is_sds() else self.fft_cmds(expr)
+            fft_cmds = [] if self.scope_is_sds() else self.math_cmds(expr)
             chs.append("MATH")
         if not chs:
             raise ValueError("Tick CH1, CH2 and/or Math next to 'Waveform capture'.")
@@ -2342,6 +2394,9 @@ class App(tk.Tk):
 
     def cursor_refresh(self, *_):
         """Re-create the cursor lines on the current plot and update the readout."""
+        for artist in self.cur_lines.values():
+            if artist.axes is not None:
+                artist.remove()
         self.cur_lines = {}
         info = self.cursor_panel()
         mode = self.cur_mode.get()
@@ -2387,6 +2442,9 @@ class App(tk.Tk):
             self.cur[k] = parse_si(self.cur_vars[k].get())
         except ValueError:
             pass
+        info = self.cursor_panel()
+        if info is not None:
+            cursor_link(info[0], self.cur, k, self.cur_src.get())
         self.cursor_refresh()
 
     def cursor_click(self, k, ev):
@@ -2434,6 +2492,9 @@ class App(tk.Tk):
             self.cur[k] = parse_si(wheel_step(text, round(exp_abs - math.log10(scale)), direction))
         except ValueError:
             return "break"
+        info = self.cursor_panel()
+        if info is not None:
+            cursor_link(info[0], self.cur, k, self.cur_src.get())
         self.cursor_refresh()
         t2 = e.get()
         idx = digit_index(t2, round(exp_abs - math.log10(_unit_scale(t2))))
@@ -2493,7 +2554,9 @@ class App(tk.Tk):
             return
         pn = info[0]
         self.cur[k] = ev.xdata / pn["xscale"] if k[0] == "x" else ev.ydata
+        cursor_link(pn, self.cur, k, self.cur_src.get())
         self.cursor_move(k, pn)
+        self.cursor_move(("y" if k[0] == "x" else "x") + k[1], pn)
         self.cursor_sync()
         self.canvas_scope.draw_idle()
 
@@ -2560,12 +2623,14 @@ class App(tk.Tk):
                         qs += [(f"v{c}", f"CH{c}:SCAle?", float), (f"c{c}", f"CH{c}:COUPling?", str),
                                (f"p{c}", f"CH{c}:PROBe?", float), (f"i{c}", f"CH{c}:INVert?", str),
                                (f"b{c}", f"CH{c}:BANdwidth?", str), (f"y{c}", f"CH{c}:POSition?", float)]
-                    qs += [("t", "HORizontal:MAIn:SCAle?", float), ("h", "HORizontal:MAIn:POSition?", float)]
+                    qs += [("t", "HORizontal:MAIn:SCAle?", float), ("h", "HORizontal:MAIn:POSition?", float),
+                           ("mv", "MATH:VERTical:SCAle?", float)]
                     for key, cmd, conv in qs:
                         try:
                             res[key] = conv(sc.query(cmd))
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            if key == "mv":
+                                res["mv_error"] = str(e)
                         time.sleep(0.05)
                 finally:
                     sc.inst.timeout = old
@@ -2596,8 +2661,13 @@ class App(tk.Tk):
                 self.sc_tdiv.set(nearest_label(TDIV_STEPS, TDIV_LABELS, res["t"]))
             if "h" in res:
                 self.sc_hpos.set(eng(res["h"], "s"))
+            if "mv" in res:
+                self.sc_math_vdiv.set(nearest_label(VDIV_STEPS, VDIV_LABELS, res["mv"]))
             self.save_config()
-            self.set_status("Scope setup read from the scope.")
+            status = "Scope setup read from the scope."
+            if "mv_error" in res:
+                status += f" Math V/div was not read: {res['mv_error']}"
+            self.set_status(status)
         self.run_bg(work, done)
 
     # ---------------- scope: profile, trigger, acquire ----------------
@@ -2609,6 +2679,8 @@ class App(tk.Tk):
 
     def scope_apply_profile(self, prof):
         """Limit the scope lists in the GUI to what this scope model has (and what verified OK)."""
+        self.sc_math_vdiv_cb.configure(
+            state="disabled" if prof.get("flavor") == "sds" or self.sc_math_op.get() == "FFT" else "readonly")
         ok = lambda cid: self.cap_ok("scope", cid)   # noqa: E731
         has = {c["id"] for c in prof["caps"]}
         meas = [m for m in SCOPE_MEAS if m[0] in prof["meas"] and ok("meas:" + m[0])] or SCOPE_MEAS

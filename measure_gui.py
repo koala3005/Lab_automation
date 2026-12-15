@@ -13,6 +13,7 @@ Run:      python measure_gui.py
 Start on the "Connection" tab: press "Scan & auto-detect", then "Connect all".
 Addresses are remembered in gui_config.json next to this file.
 """
+import textwrap
 import csv
 import functools
 import json
@@ -107,6 +108,8 @@ INSTRUMENTS = [
     ("scope", "Scope (Tektronix TDS / Siglent SDS)", ma.TDS202B),
 ]
 NAMES = {k: label for k, label, _ in INSTRUMENTS}
+
+GEN_FUNITS = {"Hz": 1.0, "kHz": 1e3, "MHz":1e6}
 
 SCOPE_MEAS = list(P.SCOPE_MEAS_ALL)
 SCOPE_DEFAULT_SLOTS = [(1, "PK2pk"), (1, "FREQuency"), (1, "CRMs"), (2, "PK2pk"), (2, "CRMs")]
@@ -439,6 +442,43 @@ def draw_info(fig, title, columns, top=0.27):
         fig.text(x, top - 0.028, "\n".join(lines), ha="left", va="top", fontsize=7.2,
                  family="monospace", linespacing=1.35)
 
+CAP_ITEMS = [
+    ("idn", "Scope-model"), ("time", "Datum en tijd"), ("timebase", "Time/div en H-positie"),
+    ("channels", "Kanalen (V/div, coupling, probe)"), ("trigger", "Trigger"),
+    ("acquire", "Acquire-modus"), ("math", "Math / FFT"), ("points", "Aantal punten"),
+    ("cursors", "Cursors"), ("meas", "Metingen (laatst gelezen)"),
+    ("psu", "Voeding"), ("gen", "Generator"), ("dmm", "Multimeter"),
+]
+CAP_FORMATS = {
+    "Word staand (16 cm breed)": dict(w=6.3, plot_h=3.8, fs=7.5, ncol=2, dpi=200),
+    "Breed (scherm / liggend)": dict(w=12.0, plot_h=5.5, fs=8.5, ncol=3, dpi=150),
+}
+
+
+def info_columns(blocks, ncol, width):
+    """Verdeel de blokken (kop, regels) over ncol kolommen en breek lange regels af."""
+    cols = [[] for _ in range(ncol)]
+    for head, lines in blocks:
+        wrapped = [t for line in lines for t in (textwrap.wrap(line, width, subsequent_indent="  ") or [""])]
+        tgt = min(cols, key=len)
+        if tgt:
+            tgt.append("")
+        tgt.append(f"[{head}]")
+        tgt += wrapped
+    return cols
+
+
+def draw_caption(fig, title, cols, fs, bottom):
+    """Titel bovenaan en de bijschriftkolommen onder het plot (bottom = hoogte van het plot in figuurfractie)."""
+    figh = fig.get_figheight()
+    fig.text(0.5, 1 - 0.06 / figh, title, ha="center", va="top", fontsize=fs + 4, weight="bold")
+    if not cols or not any(cols):
+        return
+    fig.add_artist(Line2D([0.02, 0.98], [bottom, bottom], transform=fig.transFigure, color="gray", lw=0.6))
+    n = len(cols)
+    for i, c in enumerate(cols):
+        fig.text(0.02 + i * (0.96 / n), bottom - 0.08 / figh, "\n".join(c), ha="left", va="top",
+                 fontsize=fs, family="monospace", linespacing=1.35)
 
 # ----------------------------------------------------------------------------
 # application
@@ -1502,12 +1542,26 @@ class App(tk.Tk):
 
     def build_gen(self, tab):
         pv = self.pvar
-        defaults = {"wave": "SINE", "freq": "1000", "amp": "1.0", "off": "0", "load": "Hi-Z", "ph": "0",
-                    "duty": "50", "sym": "50", "width": "0.0002", "rise": "1e-7", "fall": "1e-7", "std": "0.1",
+        defaults = {"wave": "SINE",
+                    "freq": "1000",
+                    "funit": "Hz",
+                    "amp": "1.0",
+                    "off": "0",
+                    "load": "Hi-Z",
+                    "ph": "0",
+                    "duty": "50",
+                    "sym": "50",
+                    "width": "0.0002",
+                    "rise": "1e-7",
+                    "fall": "1e-7",
+                    "std": "0.1",
                     "pol": "Normal"}
         self.gen_vars = {c: {k: pv(f"gen{c}_{k}", d) for k, d in defaults.items()} for c in (1, 2)}
-        self.gen_cb_wave, self.gen_ent = {}, {c: {} for c in (1, 2)}
-        rows = (("freq", "Frequency (Hz)"), ("amp", "Amplitude (Vpp)"), ("off", "Offset (V)  [noise: mean]"),
+        self.gen_cb_wave = {}
+        self.gen_ent = {c: {} for c in (1, 2)}
+        self.gen_cb_funit = {}
+        self.gen_prev_unit = {c: self.gen_vars[c]["funit"].get() for c in (1, 2)}
+        rows = (("freq", "Frequency"), ("amp", "Amplitude (Vpp)"), ("off", "Offset (V)  [noise: mean]"),
                 ("ph", "Phase (°)"), ("duty", "Duty (%)"), ("sym", "Symmetry (%)"), ("width", "Pulse width (s)"),
                 ("rise", "Rise time (s)"), ("fall", "Fall time (s)"), ("std", "Noise std. dev. (V)"))
         for col, c in enumerate((1, 2)):
@@ -1524,6 +1578,12 @@ class App(tk.Tk):
                 e = ttk.Entry(f, textvariable=g[key], width=14)
                 e.grid(row=r, column=1, sticky="w", padx=6)
                 self.gen_ent[c][key] = e
+                if key == "freq":
+                    cbu = ttk.Combobox(f, textvariable=g["funit"], values=list(GEN_FUNITS),
+                                       state="readonly", width=5)
+                    cbu.grid(row=r, column=2, sticky="w")
+                    cbu.bind("<<ComboboxSelected>>", lambda ev, c=c: self.gen_funit_changed(c))
+                    self.gen_cb_funit[c] = cbu
             r = len(rows) + 1
             ttk.Label(f, text="Load").grid(row=r, column=0, sticky="w", pady=3)
             ttk.Combobox(f, textvariable=g["load"], values=["Hi-Z", "50 Ω"], state="readonly",
@@ -1543,10 +1603,22 @@ class App(tk.Tk):
                             "Console tab.", foreground="gray", wraplength=700, justify="left").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=8)
 
+    def gen_funit_changed(self, c):
+        """ Rekent de waarde in het veld om, zodat de frequentie hetzelfde blijft (1000 Hz wordt 1 kHz)."""
+        g = self.gen_vars[c]
+        old, new = self.gen_prev_unit[c], g["funit"].get()
+        try:
+            hz = num(g["freq"], "frequency") * GEN_FUNITS[old]
+            g["freq"].set(f"{hz / GEN_FUNITS[new]:.10g}")
+        except ValueError:
+            pass
+        self.gen_prev_unit[c] = new
+    
     def gen_wave_changed(self, c):
         wt = self.gen_vars[c]["wave"].get()
         for key, e in self.gen_ent[c].items():
             e.config(state="normal" if wt in self.GEN_FIELDS[key] else "disabled")
+        self.gen_cb_funit[c].config(state="readonly" if wt in self.GEN_FIELDS["freq"] else "disabled")
 
     def gen_values(self, ch):
         g = self.gen_vars[ch]
@@ -1555,7 +1627,9 @@ class App(tk.Tk):
                  f=1000.0, a=1.0, o=0.0, ph=0.0, duty=50.0, sym=50.0, width=1e-3, rise=1e-7, fall=1e-7, std=0.1)
         n = lambda key, label, lo, hi: num(g[key], f"C{ch} {label}", lo, hi)   # noqa: E731
         if wt in self.GEN_FIELDS["freq"]:
-            p["f"] = n("freq", "frequency", 1e-6, 30e6)
+            p["f"] = num(g["freq"], f"C{ch} frequency") * GEN_FUNITS.get(g["funit"].get(), 1.0)
+            if not 1e-6 <= p["f"] <= 30e6:
+                raise ValueError(f"C{ch} frequency: must be between 1 µHz and 30 MHz")
             p["a"] = n("amp", "amplitude", 0.002, 20)
         p["o"] = n("off", "offset", -10, 10)
         if wt in self.GEN_FIELDS["ph"]:
@@ -1691,6 +1765,11 @@ class App(tk.Tk):
                         2: pv("col_2", COLOR_PRESETS[SDS_PRESET][2]),
                         "MATH": pv("col_math", COLOR_PRESETS[SDS_PRESET]["MATH"])}
         self.col_swatch = {}
+
+        self.cap_vars = {k: pv(f"cap_{k}", k != "points") for k, _ in CAP_ITEMS}
+        self.cap_title = pv("cap_title", "")
+        self.cap_note = pv("cap_note", "")
+        self.cap_format = pv("cap_format", list(CAP_FORMATS)[0])
 
         body = ttk.Frame(tab)
         body.pack(fill="both", expand=True)
@@ -1922,7 +2001,24 @@ class App(tk.Tk):
                                                                           sticky="w")
         self.colors_apply(redraw=False)
 
-        # ---- right side: capture bar, plot, cursor readout
+        # ---- Bijschrift page
+        pcp = ttk.Frame(nb, padding=8)
+        nb.add(pcp, text="Bijschrift")
+        ttk.Label(pcp, text="Formaat").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Combobox(pcp, textvariable=self.cap_format, values=list(CAP_FORMATS), state="readonly",
+                     width=28).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Label(pcp, text="Titel (leeg = standaard)").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(pcp, textvariable=self.cap_title, width=32).grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(pcp, text="Opmerking").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Entry(pcp, textvariable=self.cap_note, width=32).grid(row=2, column=1, sticky="w", padx=6)
+        for r, (k, label) in enumerate(CAP_ITEMS, start=3):
+            ttk.Checkbutton(pcp, text=label, variable=self.cap_vars[k]).grid(
+                row=r, column=0, columnspan=2, sticky="w")
+        ttk.Label(pcp, text="Bepaalt wat er onder de opgeslagen plaatjes (Save picture) komt te staan.",
+                  foreground="gray", wraplength=330, justify="left").grid(
+            row=len(CAP_ITEMS) + 3, column=0, columnspan=2, sticky="w", pady=6)       
+
+       # ---- right side: capture bar, plot, cursor readout
         bar = ttk.Frame(right)
         bar.pack(side="top", fill="x")
         ttk.Label(bar, text="Waveform capture:").pack(side="left", padx=3)
@@ -2744,7 +2840,7 @@ class App(tk.Tk):
             except ValueError:
                 return str(var.get())
         L, star = [], False
-        for c in (1, 2):
+        for c in ((1, 2) if self.cap_on("psu") else ()):
             a = self.applied.get(("psu", c), {})
             if "v" in a:
                 v, i, tag = f"{a['v']:g}", f"{a['i']:g}", ""
@@ -2757,7 +2853,7 @@ class App(tk.Tk):
             rv, ri = self.psu_rb[c][0].get(), self.psu_rb[c][1].get()
             if rv != "—":
                 L.append(f"   last read: {rv}, {ri}")
-        for c in (1, 2):
+        for c in ((1, 2)if self.cap_on("gen") else ()):
             a = self.applied.get(("gen", c), {})
             g = self.gen_vars[c]
             if "wt" in a:
@@ -2765,56 +2861,114 @@ class App(tk.Tk):
             else:
                 wt, fr, am, of = g["wave"].get(), val(g["freq"]), val(g["amp"]), val(g["off"])
                 hiz, tag, star = g["load"].get() == "Hi-Z", " *", True
+                try:
+                    fr = f"{float(g['freq'].get().replace(',', '.')) * GEN_FUNITS.get(g['funit'].get(), 1.0):g}"
+                except ValueError:
+                    pass
             out = ""
             if a.get("out") is not None:
                 out = "  output " + ("ON" if a["out"] else "OFF")
             L.append(f"GEN C{c}: {wt} {fr} Hz, {am} Vpp")
             L.append(f"   offset {of} V, {'Hi-Z' if hiz else '50 ohm'}{out}{tag}")
-        if self.dmm_val.get() != "—":
+        if self.cap_on("dmm") and self.dmm_val.get() != "—":
             L.append(f"DMM {self.dmm_fn.get()}: {self.dmm_val.get()} (last read)")
         if star:
             L.append("* as entered in the GUI, not applied this session")
         return L
 
+    def cap_on(self, k):
+        return bool(self.cap_vars[k].get())
+
     def scope_info_lines(self):
         i = self.last_info or {}
+        on = self.cap_on
         L = []
-        if i.get("idn"):
-            L.append(i["idn"][:58])
-        if "time" in i:
+        if on("idn") and i.get("idn"):
+            L.append(i["idn"])
+        if on("time") and "time" in i:
             L.append(f"Captured {i['time']:%Y-%m-%d %H:%M:%S}")
-        if "tdiv" in i:
+        if on("timebase") and "tdiv" in i:
             s = f"Time/div: {eng(i['tdiv'], 's')}"
             if "hpos" in i:
                 s += f"   H pos: {eng(i['hpos'], 's')}"
             L.append(s)
-        for c in (1, 2):
-            vd = i.get(f"vdiv{c}")
-            if vd is None:
-                continue
-            s = f"CH{c}: {eng(vd, 'V')}/div"
-            if f"coup{c}" in i:
-                s += f"  {i[f'coup{c}']}"
-            if f"probe{c}" in i:
-                s += f"  probe {i[f'probe{c}']:g}x"
-            if i.get(f"on{c}") in ("0", "OFF"):
-                s += "  (display off)"
-            L.append(s)
-        trig = [str(i[k]) for k in ("trig_src", "trig_slope") if k in i]
-        if "trig_level" in i:
-            trig.append(f"level {eng(i['trig_level'], 'V')}")
-        if trig:
-            L.append("Trigger: " + " ".join(trig))
-        if "acq" in i:
+        if on("channels"):
+            for c in (1, 2):
+                vd = i.get(f"vdiv{c}")
+                if vd is None:
+                    continue
+                s = f"CH{c}: {eng(vd, 'V')}/div"
+                if f"coup{c}" in i:
+                    s += f"  {i[f'coup{c}']}"
+                if f"probe{c}" in i:
+                    s += f"  probe {i[f'probe{c}']:g}x"
+                if i.get(f"on{c}") in ("0", "OFF"):
+                    s += "  (display off)"
+                L.append(s)
+        if on("trigger"):
+            trig = [str(i[k]) for k in ("trig_src", "trig_slope") if k in i]
+            if "trig_level" in i:
+                trig.append(f"level {eng(i['trig_level'], 'V')}")
+            if trig:
+                L.append("Trigger: " + " ".join(trig))
+        if on("acquire") and "acq" in i:
             L.append(f"Acquire: {i['acq']}")
-        if i.get("math"):
-            L.append(f"Math: {i['math']}")
-        if i.get("fft_zoom"):
-            hz, hp, vz, vp = i["fft_zoom"]
-            L.append(f"FFT zoom: H {hz} @{hp}%   V {vz} @{vp} div")
-        if self.last_wave:
+        if on("math"):
+            if i.get("math"):
+                L.append(f"Math: {i['math']}")
+            if i.get("fft_zoom"):
+                hz, hp, vz, vp = i["fft_zoom"]
+                L.append(f"FFT zoom: H {hz} @{hp}%   V {vz} @{vp} div")
+        if on("points") and self.last_wave:
             L.append(f"Points: {len(next(iter(self.last_wave.values()))[0])}")
-        return L or ["(no setup info was read from the scope)"]
+        return L
+
+    @ui_guard
+    def scope_save_picture(self):
+        if not self.last_wave:
+            raise RuntimeError("Capture a waveform first.")
+        fn = filedialog.asksaveasfilename(
+            defaultextension=".png", filetypes=[("PNG image", "*.png"), ("PDF", "*.pdf"), ("SVG", "*.svg")],
+            initialfile=f"scope_{datetime.now():%Y%m%d_%H%M%S}.png")
+        if not fn:
+            return
+        fm = CAP_FORMATS[self.cap_format.get()]
+        w, plot_h, fs, ncol = fm["w"], fm["plot_h"], fm["fs"], fm["ncol"]
+        fig = Figure(figsize=(w, plot_h + 1.0), dpi=fm["dpi"])
+        ctx = render_wave(fig, self.last_wave, self.last_math_kind)   # eerst om de cursorinfo te kunnen maken
+
+        blocks = []
+        def add(head, lines):
+            if lines:
+                blocks.append((head, lines))
+        note = self.cap_note.get().strip()
+        if note:
+            add("Opmerking", [note])
+        add("Scope", self.scope_info_lines())
+        if self.cap_on("cursors") and self.cur_mode.get() != "Off":
+            add("Cursors", self.scope_cursor_info(ctx)[1:])
+        if self.cap_on("meas"):
+            add("Metingen", self.scope_measure_info())
+        add("Bench", self.bench_lines())
+
+        cols = info_columns(blocks, ncol, max(20, int(w * 72 * 0.96 / ncol / (fs * 0.6)) - 1))
+        n = max((len(c) for c in cols), default=0)
+        info_in = n * fs * 1.35 / 72 + 0.35 if n else 0.0
+        total = plot_h + 0.45 + info_in
+        fig.set_size_inches(w, total)
+        bottom = info_in / total
+        ctx = render_wave(fig, self.last_wave, self.last_math_kind, rect=(0, bottom, 1, 1 - 0.45 / total))
+        mode = self.cur_mode.get()
+        if self.cap_on("cursors") and mode != "Off" and self.cur:
+            pn, name = pick_panel(ctx, self.cur_src.get())
+            if self.cur_panel_name == name:
+                draw_cursors(pn, self.cur, mode)
+        when = self.last_info.get("time", datetime.now())
+        title = self.cap_title.get().strip() or \
+            "Oscilloscope capture" + (f" - {when:%Y-%m-%d %H:%M:%S}" if self.cap_on("time") else "")
+        draw_caption(fig, title, cols, fs, bottom)
+        fig.savefig(fn, dpi=fm["dpi"])
+        self.set_status(f"Saved picture {fn}")
 
     def scope_cursor_info(self, ctx):
         mode = self.cur_mode.get()
@@ -2836,30 +2990,6 @@ class App(tk.Tk):
                 L.append(f"{chn} {names[t]}: {val}")
         return L
 
-    @ui_guard
-    def scope_save_picture(self):
-        if not self.last_wave:
-            raise RuntimeError("Capture a waveform first.")
-        fn = filedialog.asksaveasfilename(
-            defaultextension=".png", filetypes=[("PNG image", "*.png"), ("PDF", "*.pdf"), ("SVG", "*.svg")],
-            initialfile=f"scope_{datetime.now():%Y%m%d_%H%M%S}.png")
-        if not fn:
-            return
-        fig = Figure(figsize=(12, 8.6), dpi=150)
-        ctx = render_wave(fig, self.last_wave, self.last_math_kind, rect=(0, 0.30, 1, 0.95))
-        mode = self.cur_mode.get()
-        if mode != "Off" and self.cur:
-            pn, name = pick_panel(ctx, self.cur_src.get())
-            if self.cur_panel_name == name:
-                draw_cursors(pn, self.cur, mode)
-        meas = self.scope_measure_info()
-        col2 = self.scope_cursor_info(ctx) + ([""] + ["Measurements (last read)"] + meas if meas else [])
-        when = self.last_info.get("time", datetime.now())
-        draw_info(fig, f"Oscilloscope capture - {when:%Y-%m-%d %H:%M:%S}",
-                  [("Scope setup", self.scope_info_lines()), ("Cursors and measurements", col2),
-                   ("Bench settings", self.bench_lines())])
-        fig.savefig(fn, dpi=150)
-        self.set_status(f"Saved picture {fn}")
 
     @ui_guard
     def scope_save(self):
